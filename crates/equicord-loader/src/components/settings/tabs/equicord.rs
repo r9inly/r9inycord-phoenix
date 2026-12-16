@@ -94,14 +94,6 @@ fn open_source() {
     open(OsStr::new(super::REPO_URL));
 }
 
-fn donate() {
-    open(OsStr::new("https://github.com/sponsors/thororen1234"));
-}
-
-fn invite() {
-    open(OsStr::new("https://discord.gg/wKgT9j2xfN"));
-}
-
 fn contributors() {
     open(OsStr::new("https://github.com/darkwinterr/r9inycord-phoenix/graphs/contributors"));
 }
@@ -437,13 +429,15 @@ const POSITION_CHOICES: [Choice; 2] = [
 pub fn render(g: &Gpui) -> Div {
     let text = |title, description| g.heading(SharedString::new(title), SharedString::new(description));
     let flags = recognition::flags();
-    let equicord_donor = flags & recognition::EQUICORD_DONOR != 0;
-    let vencord_donor = flags & recognition::VENCORD_DONOR != 0;
+    // R9inycord 2 has no donor program of its own, so the card always shows the GitHub link.
+    let _ = flags;
+    let equicord_donor = false;
+    let vencord_donor = false;
     let donor = equicord_donor || vencord_donor;
     let (mascot, color) = if vencord_donor {
         (artwork::VENCORD_EMOJI, [0.945, 0.74, 0.72, 1.0])
     } else {
-        (artwork::DONOR_EMOJI, [0.63, 0.07, 0.14, 1.0])
+        (artwork::DONOR_EMOJI, [0.533, 0.420, 0.749, 1.0])
     };
     let support = g.recognition_card(artwork::DONATIONS, mascot, 148.0, color);
     let support = if donor {
@@ -465,11 +459,11 @@ pub fn render(g: &Gpui) -> Div {
         );
         g.child(support, g.card_text(description, 14.0, false, vencord_donor))
     } else {
-        let support = g.child(support, g.card_text("Support the Project", 16.0, true, false));
+        let support = g.child(support, g.card_text("Support R9inycord 2", 16.0, true, false));
         g.child(
             support,
             g.card_text(
-                "Please consider supporting the development of R9inycord 2 by donating!",
+                "Enjoying R9inycord 2? Check it out on GitHub and give it a star!",
                 14.0,
                 false,
                 false,
@@ -482,8 +476,7 @@ pub fn render(g: &Gpui) -> Div {
             false,
             None,
             &[
-                ("\u{2003}\u{2002}Donate", "icons/HeartOutline.svg", 47.0, donate),
-                ("Invite\u{2002}\u{2003}", "icons/LinkExternalSmall.svg", 37.0, invite),
+                ("\u{2003}\u{2002}GitHub", artwork::GITHUB, 45.0, open_source),
             ],
         ),
     );

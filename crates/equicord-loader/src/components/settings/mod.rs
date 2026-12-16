@@ -115,13 +115,12 @@ pub fn apply_section_location() {
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "R9inycord 2 Settings";
 const FIRST_PAGE: u8 = 31;
-const PAGE_LABELS: [(&str, &str, &str); 8] = [
+const PAGE_LABELS: [(&str, &str, &str); 7] = [
     ("R9inycord 2", "DESKTOP_EQUICORD", "icons/Settings.svg"),
     ("Plugins", "DESKTOP_EQUICORD_PLUGINS", "icons/PuzzlePiece.svg"),
     ("Themes", "DESKTOP_EQUICORD_THEMES", "icons/PaintPalette.svg"),
     ("Updater", "DESKTOP_EQUICORD_UPDATER", "icons/Download.svg"),
     ("Changelog", "DESKTOP_EQUICORD_CHANGELOG", "icons/Paper.svg"),
-    ("Cloud", "DESKTOP_EQUICORD_CLOUD", "icons/Cloud.svg"),
     (
         "Backup & Restore",
         "DESKTOP_EQUICORD_BACKUP_RESTORE",
