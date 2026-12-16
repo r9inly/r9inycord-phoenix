@@ -10,8 +10,8 @@ import sys
 
 ROOT = pathlib.Path(sys.argv[1])
 NAME = "R9inycord 2"
-REPO = "darkwinterr/r9inycord-phoenix"
-LOGO = "https://raw.githubusercontent.com/darkwinterr/r9inycord-2/main/assets/logo.png"
+REPO = "r9inly/r9inycord-phoenix"
+LOGO = "https://raw.githubusercontent.com/r9inly/r9inycord-2/main/assets/logo.png"
 
 # Lines that compare against text Equicord's servers send back must not change.
 SKIP_LINE = re.compile(r"==|!=|starts_with|ends_with|contains\(|strip_prefix|EquicordDevs|Equicord\.")
@@ -82,7 +82,7 @@ TOKENS = [
     ("equicord-loader", "r9inycord-loader"), ("equicord_loader", "r9inycord_loader"),
     ("equicord-inject", "r9inycord-inject"), ("equicord_inject", "r9inycord_inject"),
     ("equicord-devkit", "r9inycord-devkit"), ("equicord_devkit", "r9inycord_devkit"),
-    ('repository = "https://github.com/Equicord/Equicord-2"', 'repository = "https://github.com/darkwinterr/r9inycord-phoenix"'),
+    ('repository = "https://github.com/Equicord/Equicord-2"', 'repository = "https://github.com/r9inly/r9inycord-phoenix"'),
     ('"name": "equicord-plugins"', '"name": "r9inycord-plugins"'),
 ]
 TEXT = {".rs", ".toml", ".ts", ".tsx", ".js", ".mjs", ".json", ".md", ".sh", ".yml", ".yaml", ".lock", ""}

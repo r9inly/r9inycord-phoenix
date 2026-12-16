@@ -95,7 +95,7 @@ fn open_source() {
 }
 
 fn contributors() {
-    open(OsStr::new("https://github.com/darkwinterr/r9inycord-phoenix/graphs/contributors"));
+    open(OsStr::new("https://github.com/r9inly/r9inycord-phoenix/graphs/contributors"));
 }
 
 fn dismiss_top_notice(_: &'static str) {

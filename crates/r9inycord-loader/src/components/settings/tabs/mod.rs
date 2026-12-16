@@ -31,7 +31,7 @@ mod tests {
 
     #[test]
     fn the_repository_url_is_the_equicord_2_repository() {
-        assert_eq!(super::REPO_URL, "https://github.com/darkwinterr/r9inycord-phoenix");
+        assert_eq!(super::REPO_URL, "https://github.com/r9inly/r9inycord-phoenix");
     }
 
     #[test]

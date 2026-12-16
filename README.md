@@ -1,30 +1,30 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/darkwinterr/r9inycord-2/main/assets/logo.png" width="128" alt="R9inycord 2 logo">
+<img src="https://raw.githubusercontent.com/r9inly/r9inycord-2/main/assets/logo.png" width="128" alt="R9inycord 2 logo">
 
 # R9inycord 2 for Discord Phoenix
 
 **R9inycord 2, rebuilt for Discord Phoenix, the new desktop app Discord is writing in Rust.**
 
 [![Status](https://img.shields.io/badge/status-coming%20soon-886bbf?style=flat-square)](#coming-soon)
-[![Status](https://img.shields.io/badge/status-in%20testing-c3a0eb?style=flat-square)](https://darkwinterr.github.io/r9inycord/phoenix.html)
+[![Status](https://img.shields.io/badge/status-in%20testing-c3a0eb?style=flat-square)](https://r9inly.github.io/r9inycord/phoenix.html)
 [![License](https://img.shields.io/badge/license-GPL--3.0-886bbf?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-2e2e30?style=flat-square)](#platforms)
 
-[**Website**](https://darkwinterr.github.io/r9inycord/phoenix.html) · [**Tester build**](#about-the-tester-build) · [**Coming soon**](#coming-soon) · [**Plugin status**](https://darkwinterr.github.io/r9inycord/phoenix.html) · [**Regular Discord version**](https://github.com/darkwinterr/r9inycord-2)
+[**Website**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Tester build**](#about-the-tester-build) · [**Coming soon**](#coming-soon) · [**Plugin status**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Regular Discord version**](https://github.com/r9inly/r9inycord-2)
 
 </div>
 
 ---
 
 > [!WARNING]
-> **R9inycord 2 for Phoenix is coming soon.** Right now it's a tester build: there's no installer to download yet, and the code is private while it's being finished. If you want something that just works today, use [R9inycord 2 for the regular Discord app](https://github.com/darkwinterr/r9inycord-2).
+> **R9inycord 2 for Phoenix is coming soon.** Right now it's a tester build: there's no installer to download yet, and the code is private while it's being finished. If you want something that just works today, use [R9inycord 2 for the regular Discord app](https://github.com/r9inly/r9inycord-2).
 
 ## Which version do I need?
 
 | Your Discord | Use | Status |
 | --- | --- | --- |
-| The regular Discord app (most people) | [**R9inycord 2**](https://github.com/darkwinterr/r9inycord-2) | ✅ Stable, download the installer |
+| The regular Discord app (most people) | [**R9inycord 2**](https://github.com/r9inly/r9inycord-2) | ✅ Stable, download the installer |
 | Discord Phoenix, the new app | **R9inycord 2 for Phoenix** (this repo) | 🧪 Tester build, build it yourself |
 
 To check, open Discord's **User Settings** and look at the version at the bottom of the list on the left. If it starts with `2.0.` and says `x64`, you're on Phoenix.
@@ -46,7 +46,7 @@ Discord Phoenix is a brand new desktop app that Discord is writing from scratch 
 - **Things can break when Discord updates.** Phoenix changes often. When a Discord update moves something a feature depends on, that feature turns itself off and writes a line in the log instead of crashing Discord.
 - **Windows first.** Every feature lands on Windows first, then Linux, then macOS.
 
-**Found a bug?** Open an [issue](https://github.com/darkwinterr/r9inycord-phoenix/issues). Include your Discord version (bottom of the settings list), what you did, and your log file (see [Troubleshooting](#troubleshooting)).
+**Found a bug?** Open an [issue](https://github.com/r9inly/r9inycord-phoenix/issues). Include your Discord version (bottom of the settings list), what you did, and your log file (see [Troubleshooting](#troubleshooting)).
 
 ## Coming soon
 
@@ -62,7 +62,7 @@ What's left before R9inycord 2 for Phoenix is finished:
 | 🍎 | **macOS support.** Plugins and settings pages on Mac. | The loader starts, nothing else yet. |
 | 🌐 | **Public release.** Open the code and post it on the website. | When the list above is mostly done. |
 
-Follow along on the [**Phoenix page**](https://darkwinterr.github.io/r9inycord/phoenix.html). The plugin list there updates itself every day as plugins are finished.
+Follow along on the [**Phoenix page**](https://r9inly.github.io/r9inycord/phoenix.html). The plugin list there updates itself every day as plugins are finished.
 
 ## Platforms
 
@@ -82,7 +82,7 @@ Phoenix is a completely different app from regular Discord, so every plugin has 
 | 🟡 **Partly works** | The main feature works, some options are missing |
 | ⏳ **Coming soon** | Listed in settings, but doesn't do anything yet |
 
-The [**Phoenix page on the website**](https://darkwinterr.github.io/r9inycord/phoenix.html) lists every plugin with its status and exactly what's missing.
+The [**Phoenix page on the website**](https://r9inly.github.io/r9inycord/phoenix.html) lists every plugin with its status and exactly what's missing.
 
 > [!TIP]
 > A plugin that does nothing when you turn it on is most likely **Coming soon**, not broken. Check its status on the website first.
@@ -107,7 +107,7 @@ This is how you install the tester build.
 Turn on Phoenix in Discord and open it once, then in a terminal:
 
 ```sh
-git clone https://github.com/darkwinterr/r9inycord-phoenix
+git clone https://github.com/r9inly/r9inycord-phoenix
 cd r9inycord-phoenix
 just setup
 just build
@@ -155,7 +155,7 @@ Run `rustup update`, check `node --version` is 22.18 or newer, and run `just set
 <details>
 <summary><b>A plugin doesn't do anything</b></summary>
 
-Check the [plugin status](https://darkwinterr.github.io/r9inycord/phoenix.html). Many are still **Coming soon**. If it says **Works** and still does nothing, restart Discord, and if that doesn't help, [open an issue](https://github.com/darkwinterr/r9inycord-phoenix/issues) with your log file attached.
+Check the [plugin status](https://r9inly.github.io/r9inycord/phoenix.html). Many are still **Coming soon**. If it says **Works** and still does nothing, restart Discord, and if that doesn't help, [open an issue](https://github.com/r9inly/r9inycord-phoenix/issues) with your log file attached.
 </details>
 
 <details>

@@ -12,10 +12,10 @@ use crate::components::gpui::{Ask, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 use crate::{home, log, plugins};
 
-const REPO: &str = "darkwinterr/r9inycord-phoenix";
+const REPO: &str = "r9inly/r9inycord-phoenix";
 const HASH: &str = env!("EQUICORD_GIT_HASH");
 const BUILD_URL: &str = concat!(
-    "https://github.com/darkwinterr/r9inycord-phoenix/commit/",
+    "https://github.com/r9inly/r9inycord-phoenix/commit/",
     env!("EQUICORD_GIT_HASH")
 );
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];

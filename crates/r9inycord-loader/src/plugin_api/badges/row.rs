@@ -1009,7 +1009,7 @@ fn contributor_modal(g: &Gpui, name: &str) -> Div {
     };
     let summary = [
         (before.as_str(), None),
-        ("contributed", Some("https://github.com/darkwinterr/r9inycord-phoenix")),
+        ("contributed", Some("https://github.com/r9inly/r9inycord-phoenix")),
         (after.as_str(), None),
     ];
     let body = g.child(

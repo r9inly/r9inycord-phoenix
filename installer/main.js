@@ -68,9 +68,9 @@ const api = {
   opendir: async () => { require("fs").mkdirSync(inst.dataDir(), { recursive: true }); await shell.openPath(inst.dataDir()); return { ok: true }; },
   openurl: (b) => {
     const urls = {
-      issues: "https://github.com/darkwinterr/r9inycord-phoenix/issues",
-      releases: "https://github.com/darkwinterr/r9inycord-phoenix/releases",
-      repo: "https://github.com/darkwinterr/r9inycord-phoenix"
+      issues: "https://github.com/r9inly/r9inycord-phoenix/issues",
+      releases: "https://github.com/r9inly/r9inycord-phoenix/releases",
+      repo: "https://github.com/r9inly/r9inycord-phoenix"
     };
     const u = urls[b && b.url];
     if (!u) return { ok: false, error: "Unknown link." };

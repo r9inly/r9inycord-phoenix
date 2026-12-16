@@ -4,7 +4,7 @@
   "private": true,
   "description": "Installs R9inycord 2 into Discord Phoenix.",
   "license": "GPL-3.0-or-later",
-  "author": "darkwinterr",
+  "author": "r9inly",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

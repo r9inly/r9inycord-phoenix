@@ -19,10 +19,10 @@ use crate::log;
 use crate::patches::relaunch;
 use crate::plugin_api::notifications;
 
-const REPO: &str = "darkwinterr/r9inycord-phoenix";
+const REPO: &str = "r9inly/r9inycord-phoenix";
 const HASH: &str = env!("EQUICORD_GIT_HASH");
 const BUILD_URL: &str = concat!(
-    "https://github.com/darkwinterr/r9inycord-phoenix/commit/",
+    "https://github.com/r9inly/r9inycord-phoenix/commit/",
     env!("EQUICORD_GIT_HASH")
 );
 const SOURCE: &str = env!("EQUICORD_SOURCE_DIR");
