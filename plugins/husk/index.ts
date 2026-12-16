@@ -13,12 +13,12 @@ const settings = definePluginSettings({
         default: true,
     },
     emojiName: {
-        description: "Emoji name (default (from Vencord Server): husk)",
+        description: "Emoji name (default : husk)",
         type: OptionType.STRING,
         default: "husk",
     },
     emojiID: {
-        description: "Emoji ID (default (from Vencord Server): 1026532993923293184)",
+        description: "Emoji ID (default : 1026532993923293184)",
         type: OptionType.BIGINT,
         default: 1026532993923293184n,
     },

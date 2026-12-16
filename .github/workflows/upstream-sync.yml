@@ -1,6 +1,6 @@
 name: Upstream sync
 
-# Pulls new changes from Equicord 2 every day, re-applies the R9inycord 2 rebrand,
+# Pulls new upstream changes every day, re-applies the R9inycord 2 rebrand,
 # and opens a pull request. Merging the pull request publishes a new release.
 
 on:
@@ -20,11 +20,11 @@ jobs:
             - uses: actions/checkout@v4
               with:
                   fetch-depth: 1
-            - name: Fetch Equicord 2
+            - name: Fetch upstream
               id: fetch
               run: |
                   LAST=$(cat .upstream)
-                  git remote add upstream https://github.com/Equicord/Equicord-2
+                  git remote add upstream "https://github.com/${{ vars.UPSTREAM_REPO }}"
                   git fetch --depth=1 upstream main
                   git fetch --depth=1 upstream "$LAST"
                   NEW=$(git rev-parse upstream/main)
@@ -68,7 +68,7 @@ jobs:
                   echo "$NEW" > .upstream
                   rm -f upstream.patch apply.log
                   git add -A
-                  git commit -m "Sync Equicord 2 changes (${LAST:0:7}...${NEW:0:7})"
+                  git commit -m "Sync upstream changes (${LAST:0:7}...${NEW:0:7})"
                   git push -u origin "$BRANCH" --force
             - name: Open pull request
               if: steps.fetch.outputs.same != 'true' && steps.apply.outputs.conflict != 'true'
@@ -80,8 +80,8 @@ jobs:
               run: |
                   if gh pr list --head "$BRANCH" --json number -q '.[0].number' | grep -q .; then exit 0; fi
                   gh pr create --head "$BRANCH" --base main \
-                      --title "Sync Equicord 2 (${NEW:0:7})" \
-                      --body "New changes from Equicord 2 between \`${LAST:0:7}\` and \`${NEW:0:7}\`, with the R9inycord 2 rebrand applied. Merge this to publish a new release."
+                      --title "Sync upstream (${NEW:0:7})" \
+                      --body "New upstream changes between \`${LAST:0:7}\` and \`${NEW:0:7}\`, with the R9inycord 2 rebrand applied. Merge this to publish a new release."
             - name: Report a conflict
               if: steps.apply.outputs.conflict == 'true'
               env:
@@ -89,4 +89,4 @@ jobs:
                   NEW: ${{ steps.fetch.outputs.new }}
               run: |
                   gh issue create --title "Upstream sync needs a hand (${NEW:0:7})" \
-                      --body "Equicord 2's latest changes clash with R9inycord 2's own edits, so they couldn't be applied automatically. Ask Claude to resolve the sync for \`${NEW:0:7}\`."
+                      --body "The latest upstream changes clash with R9inycord 2's own edits, so they couldn't be applied automatically. Ask Claude to resolve the sync for \`${NEW:0:7}\`."

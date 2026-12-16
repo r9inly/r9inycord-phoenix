@@ -1,0 +1,17 @@
+[package]
+name = "r9inycord-inject"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "r9inycord-inject"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0.157"

@@ -786,7 +786,7 @@ const settings = definePluginSettings({
     permanentlyRemoveLogByDefault: {
         default: false,
         type: OptionType.BOOLEAN,
-        description: "Vencord's base MessageLogger remove log button wiil delete logs permanently",
+        description: "The base MessageLogger remove log button wiil delete logs permanently",
     },
     hideMessageFromMessageLoggers: {
         default: false,

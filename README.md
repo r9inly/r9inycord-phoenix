@@ -39,10 +39,6 @@ just build
 just inject
 ```
 
-## Credits
-
-R9inycord 2 for Phoenix is built on [Equicord 2](https://github.com/Equicord/Equicord-2), which is being developed by the Equicord team. Credit for the Phoenix port goes to them. See [NOTICE](NOTICE).
-
 ## License
 
 GPL-3.0 or later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -13,6 +13,6 @@
             "@utils/*": ["./shared/utils/*"]
         }
     },
-    "include": ["../crates/equicord-loader/equicord.d.ts", "*/**/*.ts"],
+    "include": ["../crates/r9inycord-loader/equicord.d.ts", "*/**/*.ts"],
     "exclude": ["node_modules"]
 }

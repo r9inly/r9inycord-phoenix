@@ -9,7 +9,7 @@ const equicordContributors = badgeIds([...Object.values(EquicordDevs), ...Object
 
 definePlugin({
     name: "ContributorBadges",
-    description: "Adds the R9inycord 2 and Vencord contributor badges.",
+    description: "Adds contributor badges.",
     authors: [Devs.thororen],
     required: true,
     userProfileBadges: [

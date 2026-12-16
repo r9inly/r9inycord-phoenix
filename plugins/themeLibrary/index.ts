@@ -97,7 +97,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ThemeLibrary",
-    description: "A library of themes for Vencord.",
+    description: "A library of themes for R9inycord 2.",
     tags: ["Appearance", "Customisation"],
     authors: [EquicordDevs.Fafa],
     settings,

@@ -29,13 +29,13 @@ jobs:
             - name: Bundle plugins
               run: pnpm --dir plugins install --frozen-lockfile && pnpm --dir plugins run bundle
             - name: Build loader and injector
-              run: cargo build --release -p equicord-loader -p equicord-inject
+              run: cargo build --release -p r9inycord-loader -p r9inycord-inject
             - name: Package raw files
               shell: bash
               run: |
                   mkdir r9inycord-phoenix-windows
                   cp target/release/r9inycord.dll r9inycord-phoenix-windows/
-                  cp target/release/equicord-inject.exe r9inycord-phoenix-windows/r9inycord-inject.exe
+                  cp target/release/r9inycord-inject.exe r9inycord-phoenix-windows/r9inycord-inject.exe
                   cp README.md LICENSE NOTICE r9inycord-phoenix-windows/
                   7z a r9inycord-phoenix-windows.zip r9inycord-phoenix-windows
             - name: Stage installer payload
@@ -45,7 +45,7 @@ jobs:
               run: |
                   mkdir -p installer/payload
                   cp target/release/r9inycord.dll installer/payload/
-                  cp target/release/equicord-inject.exe installer/payload/r9inycord-inject.exe
+                  cp target/release/r9inycord-inject.exe installer/payload/r9inycord-inject.exe
                   node -e "require('fs').writeFileSync('installer/payload/update.json', JSON.stringify({version: process.env.TAG.replace(/^v/, '')}, null, 2))"
             - name: Install installer deps
               working-directory: installer

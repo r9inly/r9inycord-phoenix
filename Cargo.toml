@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/equicord-inject",
-    "crates/equicord-loader",
+    "crates/r9inycord-inject",
+    "crates/r9inycord-loader",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Equicord/Equicord-2"
+repository = "https://github.com/darkwinterr/r9inycord-phoenix"
 publish = false
 
 [workspace.lints.rust]

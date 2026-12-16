@@ -31,60 +31,60 @@ build-dev: bundle
 [unix]
 [positional-arguments]
 launch *args:
-    target/release/equicord-inject "$@"
+    target/release/r9inycord-inject "$@"
 
 # Start Discord Phoenix once with the loader from the last release build
 [windows]
 launch:
-    target\release\equicord-inject.exe
+    target\release\r9inycord-inject.exe
 
 # Build, then launch
 [unix]
 [positional-arguments]
 build-launch *args: build
-    target/release/equicord-inject "$@"
+    target/release/r9inycord-inject "$@"
 
 # Build, then launch
 [windows]
 build-launch: build
-    target\release\equicord-inject.exe
+    target\release\r9inycord-inject.exe
 
 # Same as build-launch, with a debug build
 [unix]
 [positional-arguments]
 dev *args: build-dev
-    cargo run -p equicord-inject -- "$@"
+    cargo run -p r9inycord-inject -- "$@"
 
 # Same as build-launch, with a debug build
 [windows]
 dev: build-dev
-    cargo run -p equicord-inject
+    cargo run -p r9inycord-inject
 
 # Install the loader from the last release build into Discord Phoenix (Windows)
 [windows]
 inject:
-    target\release\equicord-inject.exe --install
+    target\release\r9inycord-inject.exe --install
 
 # Build, then inject (Windows)
 [windows]
 build-inject: build
-    target\release\equicord-inject.exe --install
+    target\release\r9inycord-inject.exe --install
 
 # Remove the installed loader (Windows)
 [windows]
 uninject:
-    cargo run --release -p equicord-inject -- --uninstall
+    cargo run --release -p r9inycord-inject -- --uninstall
 
-# Run equicord-devkit, a separate workspace. Pass the Discord binary
+# Run r9inycord-devkit, a separate workspace. Pass the Discord binary
 [unix]
 [positional-arguments]
 devkit binary:
-    cargo run --release --manifest-path tools/equicord-devkit/Cargo.toml -- "$1"
+    cargo run --release --manifest-path tools/r9inycord-devkit/Cargo.toml -- "$1"
 
-# Run equicord-devkit, a separate workspace. Pass the Discord binary
+# Run r9inycord-devkit, a separate workspace. Pass the Discord binary
 [windows]
 devkit binary:
-    cargo run --release --manifest-path tools/equicord-devkit/Cargo.toml -- "{{ binary }}"
+    cargo run --release --manifest-path tools/r9inycord-devkit/Cargo.toml -- "{{ binary }}"
 
 # Run clippy
 lint: bundle

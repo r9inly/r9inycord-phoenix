@@ -26,7 +26,7 @@ const settings = definePluginSettings({
             { label: "R9inycord 2 Toolbox", value: "TOOLBOX" },
         ],
         onChange: registerButton,
-        hidden: () => !Settings.plugins.EquicordToolbox?.enabled,
+        hidden: () => !Settings.plugins.R9inycordToolbox?.enabled,
     },
 });
 

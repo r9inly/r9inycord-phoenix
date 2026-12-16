@@ -148,7 +148,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         default: true,
         restartNeeded: true,
-        hidden: () => !Settings.plugins.EquicordToolbox?.enabled,
+        hidden: () => !Settings.plugins.R9inycordToolbox?.enabled,
     },
 });
 

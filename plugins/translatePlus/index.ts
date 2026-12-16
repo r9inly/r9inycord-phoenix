@@ -305,7 +305,7 @@ const cleanups: (() => void)[] = [];
 migratePluginSettings("TranslatePlus", "Translate+");
 definePlugin({
     name: "TranslatePlus",
-    description: "Vencord's translate plugin but with support for artistic languages!",
+    description: "Translate messages, with support for artistic languages!",
     tags: ["Chat", "Utility"],
     authors: [Devs.Ven, EquicordDevs.Prince527],
     settings,
