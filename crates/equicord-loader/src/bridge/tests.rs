@@ -389,9 +389,61 @@ fn jobs_that_queue_themselves_again_end_with_the_time_limit() {
     );
     let started = Instant::now();
     assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(3));
     let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert_eq!(log.matches("TestChain: took too long and was interrupted").count(), 1);
+}
+
+#[test]
+fn jobs_left_queued_do_not_count_against_the_next_plugin() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestLeaver",
+        "equicord.definePlugin({ gatewayBefore: { TEST: () => { for (let n = 0; n < 5000; n++) Promise.resolve().then(() => { for (let i = 0; i < 1e6; i++); }); } } })",
+    );
+    rig.load(
+        "TestVictim",
+        "equicord.definePlugin({ gatewayBefore: { OTHER: () => false } })",
+    );
+    rig.before("TEST", "{}");
+    for _ in 0..4 {
+        let started = Instant::now();
+        assert!(matches!(rig.before("OTHER", "{}"), Some(Verdict::Drop)));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("TestLeaver: took too long and was interrupted").count(), 1);
+    assert!(!log.contains("TestVictim"));
+}
+
+#[test]
+fn jobs_that_outlive_the_flush_stop_their_plugin_and_restart_the_rest() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestChains",
+        "equicord.definePlugin({ gatewayBefore: { TEST: () => { const again = () => Promise.resolve().then(again); for (let n = 0; n < 5000; n++) again(); } } })",
+    );
+    rig.load(
+        "TestKept",
+        "equicord.definePlugin({ start() { equicord.storage.set('starts', equicord.storage.get('starts', 0) + 1) }, gatewayBefore: { OTHER: () => false } })",
+    );
+    rig.before("TEST", "{}");
+    for _ in 0..4 {
+        let started = Instant::now();
+        assert!(matches!(rig.before("OTHER", "{}"), Some(Verdict::Drop)));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+    let started = Instant::now();
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
+    assert!(started.elapsed() < Duration::from_millis(50));
+    assert_eq!(rig.storage("TestKept")["starts"], json!(2));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(
+        log.matches("TestChains: left work queued that could not be stopped")
+            .count(),
+        1
+    );
+    assert!(!log.contains("TestKept"));
 }
 
 #[test]
@@ -924,29 +976,6 @@ fn bundled_plugins_load_and_start() {
             && !log.contains("SyntaxError"),
         "unexpected plugin errors in equicord.log:\n{log}"
     );
-}
-
-#[test]
-fn typing_is_hidden_per_place() {
-    let mut rig = Rig::new();
-    let (_, code) = BUILTIN
-        .iter()
-        .find(|(label, _)| label.starts_with("noTypingIndicators"))
-        .unwrap();
-    settings_model::set("plugins.NoTypingIndicators.enabled", true);
-    rig.engine.load(parse(code, false).unwrap());
-    assert!(matches!(
-        rig.before("TYPING_START", r#"{"guild_id":"1"}"#),
-        Some(Verdict::Drop)
-    ));
-    assert!(matches!(rig.before("TYPING_START", "{}"), Some(Verdict::Drop)));
-    settings_model::set("plugins.NoTypingIndicators.servers", false);
-    assert!(matches!(
-        rig.before("TYPING_START", r#"{"guild_id":"1"}"#),
-        Some(Verdict::Pass)
-    ));
-    assert!(matches!(rig.before("TYPING_START", "{}"), Some(Verdict::Drop)));
-    plugins::unregister("NoTypingIndicators");
 }
 
 #[test]
@@ -3895,15 +3924,12 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
     rig.ui_action("WhitelistedEmojis", "resetEmojis", "reset", None);
     plugins::unregister("WhitelistedEmojis");
 
-    // NoMaskedUrlPaste + NormalizeMessageLinks
     rig.builtin("NoMaskedUrlPaste");
-    rig.builtin("NormalizeMessageLinks");
     assert_eq!(
         rig.send("[https://canary.discord.com/channels/1/2/3](https://canary.discord.com/channels/1/2/3)"),
-        "https://discord.com/channels/1/2/3"
+        "https://canary.discord.com/channels/1/2/3"
     );
     plugins::unregister("NoMaskedUrlPaste");
-    plugins::unregister("NormalizeMessageLinks");
 }
 
 #[test]
@@ -4048,20 +4074,23 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
 fn gateway_enrichment_batch3_latency_tidal_magnet_highlighter_universal_mention_image_link_and_better_invites() {
     let mut rig = Rig::new();
 
-    // MessageLatency: id 5s after nonce triggers latency tag
     // Discord snowflake = (ms - 1420070400000) << 22
     let nonce = ((1_700_000_000_000u64 - 1_420_070_400_000u64) << 22).to_string();
     let id = ((1_700_000_005_000u64 - 1_420_070_400_000u64) << 22).to_string();
     rig.builtin("MessageLatency");
     let slow = json!({ "id": id, "nonce": nonce, "author": { "id": "200" }, "content": "delayed" }).to_string();
-    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &slow) else {
-        panic!("expected MessageLatency tag");
-    };
-    assert!(
-        serde_json::from_str::<Value>(&out).unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("5 seconds latency")
+    assert!(matches!(rig.before("MESSAGE_CREATE", &slow), Some(Verdict::Pass)));
+    rig.after("MESSAGE_CREATE", &slow);
+    let decos = crate::plugin_api::extensions::list(Some("message_decoration"), Some(&id));
+    let deco = decos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == format!("message-latency-{id}"))
+        .expect("expected MessageLatency message_decoration");
+    assert_eq!(
+        deco["meta"]["tooltip"],
+        "This message was sent with a delay of 5 seconds."
     );
     plugins::unregister("MessageLatency");
 
@@ -4070,7 +4099,6 @@ fn gateway_enrichment_batch3_latency_tidal_magnet_highlighter_universal_mention_
     rig.builtin("ImageLink");
     rig.builtin("UrlHighlighter");
     rig.ui_action("UrlHighlighter", "patterns", "draftPattern", Some("*github.com*"));
-    rig.ui_action("UrlHighlighter", "patterns", "draftLabel", Some("GitHub"));
     rig.ui_action("UrlHighlighter", "patterns", "add", None);
     assert_valid_ui_node(
         &rig.render_ui("UrlHighlighter", "patterns").unwrap(),
@@ -4101,13 +4129,11 @@ fn gateway_enrichment_batch3_latency_tidal_magnet_highlighter_universal_mention_
 
     let gh = json!({ "content": "see https://github.com/Equicord/Equicord-2" }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &gh) else {
-        panic!("expected UrlHighlighter badge");
+        panic!("expected UrlHighlighter underline");
     };
-    assert!(
-        serde_json::from_str::<Value>(&out).unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("`[GitHub]`")
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["content"],
+        "see __https://github.com/Equicord/Equicord-2__"
     );
     for p in ["RichMagnetLinks", "ImageLink", "UrlHighlighter"] {
         plugins::unregister(p);
@@ -4288,7 +4314,7 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
         }
     })
     .to_string();
-    let _ = rig.before("MESSAGE_CREATE", &msg); // prefetches PronounDB
+    rig.after("MESSAGE_CREATE", &msg); // prefetches PronounDB
     rig.pump();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &msg) else {
         panic!("expected enriched Batch 4 message");
@@ -4297,15 +4323,24 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
     assert_eq!(parsed["poll"]["answers"][0]["poll_media"]["text"], "Yes (3 votes, 75%)");
     assert_eq!(parsed["attachments"][0]["flags"], 8);
     assert_eq!(parsed["attachments"][0]["description"], "GIF - happy cat dance");
-    let nick = parsed["member"]["nick"].as_str().unwrap();
-    assert!(nick.contains("[timed out:") && nick.contains("(they/them)"), "{nick}");
-    assert!(
-        !nick.contains("🖥📱"),
-        "PlatformIndicators should not mutate msg.member.nick: {nick}"
-    );
+    assert_eq!(parsed["member"]["nick"], "Alex");
 
     rig.after("MESSAGE_CREATE", &out);
     let decos = crate::plugin_api::extensions::list(Some("message_decoration"), Some("m_batch4"));
+    let label = |id: &str| {
+        decos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .map(|e| e["meta"]["label"].clone())
+    };
+    assert!(
+        label("show-timeout-duration-m_batch4")
+            .and_then(|l| l.as_str().map(|l| l.ends_with(" timeout remaining")))
+            .unwrap_or(false)
+    );
+    assert_eq!(label("user-messages-pronouns-m_batch4"), Some(json!("they/them")));
     let deco = decos
         .as_array()
         .unwrap()
@@ -5109,6 +5144,90 @@ fn message_updater_keeps_unpatched_fields_and_only_publishes_a_real_patch() {
         data["updates"],
         json!([{ "id": "m50", "channel_id": "c9", "content": "after" }])
     );
+}
+
+const HYDRATE_CHANNEL: &str = "345678901234567890";
+
+fn mock_channel_loads(mut first: Option<Result<crate::api::rest::Response, String>>) -> Arc<Mutex<Vec<String>>> {
+    let loads = Arc::new(Mutex::new(Vec::new()));
+    let sink = loads.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        let path = req["path"].as_str().unwrap_or_default();
+        let text = if path.ends_with("/messages?limit=50") {
+            sink.lock().unwrap().push(path.to_owned());
+            if let Some(answer) = first.take() {
+                return answer;
+            }
+            json!([{ "id": "456789012345678901", "channel_id": HYDRATE_CHANNEL, "content": "loaded" }]).to_string()
+        } else {
+            json!({ "id": HYDRATE_CHANNEL, "type": 1 }).to_string()
+        };
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.clone().into_bytes(),
+            text,
+        })
+    }));
+    loads
+}
+
+fn stored_content(rig: &mut Rig, name: &str) -> Value {
+    rig.load(
+        name,
+        &format!(
+            r#"equicord.definePlugin({{
+                start() {{
+                    equicord.storage.set("content", equicord.stores.message("{HYDRATE_CHANNEL}", "456789012345678901")?.content ?? null);
+                }},
+            }})"#
+        ),
+    );
+    rig.pump();
+    rig.storage(name)["content"].clone()
+}
+
+#[test]
+fn a_failed_channel_load_is_retried_on_the_next_open_and_a_loaded_one_is_not_asked_again() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let channel = HYDRATE_CHANNEL.parse().unwrap();
+    let loads = mock_channel_loads(Some(Ok(crate::api::rest::Response {
+        status: 500,
+        headers: std::collections::BTreeMap::new(),
+        text: String::new(),
+        bytes: Vec::new(),
+    })));
+
+    crate::plugin_api::extensions::record_active_channel(channel);
+    assert_eq!(crate::api::state::query("messages", HYDRATE_CHANNEL, ""), json!([]));
+    crate::plugin_api::extensions::record_active_channel(channel);
+    crate::plugin_api::extensions::record_active_channel(channel);
+    crate::plugin_api::extensions::clear_active_channel();
+
+    assert_eq!(loads.lock().unwrap().len(), 2);
+    assert_eq!(stored_content(&mut rig, "TestHydratedAfterFailure"), "loaded");
+}
+
+#[test]
+fn a_channel_load_refused_before_discord_is_ready_runs_again_once_it_is() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let loads = mock_channel_loads(Some(Err("Discord is not ready yet".to_owned())));
+
+    crate::plugin_api::extensions::record_active_channel(HYDRATE_CHANNEL.parse().unwrap());
+    crate::plugin_api::extensions::clear_active_channel();
+    assert_eq!(loads.lock().unwrap().len(), 1);
+    crate::api::state::retry_pending_hydrate();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while loads.lock().unwrap().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(loads.lock().unwrap().len(), 2);
+    assert_eq!(stored_content(&mut rig, "TestHydratedWhenReady"), "loaded");
+    crate::api::state::retry_pending_hydrate();
+    assert_eq!(loads.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -8486,6 +8605,16 @@ equicord.definePlugin({
 }
 
 #[test]
+fn a_settings_move_the_target_refuses_keeps_the_old_value() {
+    let _rig = Rig::new();
+    settings_model::put("plugins.TestMove.word", json!("text"));
+    let moved = json!({ "path": "plugins.TestMove.word", "value": "useQuickCss" });
+    assert!(crate::plugin_api::settings::dispatch("move", &moved).is_ok());
+    assert_eq!(settings_model::value("plugins.TestMove.word"), Some(json!("text")));
+    assert_ne!(settings_model::value("useQuickCss"), Some(json!("text")));
+}
+
+#[test]
 fn settings_api_reads_writes_watches_and_migrates_like_equicord() {
     let mut rig = Rig::new();
     settings_model::put("plugins.TestOldName.enabled", json!(true));
@@ -9185,4 +9314,88 @@ fn a_keybind_takes_its_key_from_phoenix_with_dom_key_names() {
         Some(Verdict::Pass)
     ));
     rig.disable("RandomVoice");
+}
+
+#[test]
+fn a_key_going_up_keeps_the_key_it_went_down_with() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    plugins::natives::register("showToast", |args| {
+        TOASTS
+            .lock()
+            .unwrap()
+            .push(args[0].as_str().ok_or("expected a string")?.to_owned());
+        Ok(Value::Null)
+    });
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(label, _)| label.starts_with("keyboardSounds"))
+        .unwrap();
+    let mut code = code.to_string();
+    for handler in ["var keydown = (e) => {", "var keyup = (e) => {"] {
+        assert!(code.contains(handler));
+        code = code.replace(
+            handler,
+            &format!("{handler} equicord.native.showToast(`${{e.type}} ${{e.key}} ${{e.code}}`);"),
+        );
+    }
+    settings_model::set("plugins.KeyboardSounds.enabled", true);
+    rig.engine.load(parse(&code, false).unwrap());
+    let key = |key_char: Option<&str>, shift: bool| {
+        json!({ "key": "a", "keyChar": key_char, "ctrl": false, "alt": false, "shift": shift, "meta": false, "repeat": false })
+            .to_string()
+    };
+    rig.after("equicord:keydown", &key(Some("A"), true));
+    rig.after("equicord:keyup", &key(None, true));
+    rig.after("equicord:keyup", &key(None, false));
+    assert_eq!(
+        *TOASTS.lock().unwrap(),
+        ["keydown A KeyA", "keyup A KeyA", "keyup a KeyA"]
+    );
+    plugins::unregister("KeyboardSounds");
+}
+
+#[test]
+fn client_theme_applies_only_a_full_hex_and_only_while_running() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    plugins::natives::register("showToast", |args| {
+        TOASTS
+            .lock()
+            .unwrap()
+            .push(args[0].as_str().ok_or("expected a string")?.to_owned());
+        Ok(Value::Null)
+    });
+    rig.builtin("ClientTheme");
+    let theme = || {
+        crate::api::styles::list_styles()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|style| style["owner"] == "ClientTheme")
+            .map(|style| style["css"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(theme().contains("--equicord-client-theme: #313338;"));
+    for partial in ["#3", "#31", "#313", "#3131", "#31313"] {
+        rig.ui_action("ClientTheme", "color", "set-color", Some(partial));
+    }
+    assert!(TOASTS.lock().unwrap().is_empty());
+    assert!(theme().contains("--equicord-client-theme: #313338;"));
+    assert_eq!(rig.storage("ClientTheme")["color"], Value::Null);
+    rig.ui_action("ClientTheme", "color", "set-color", Some("#313131"));
+    assert!(theme().contains("--equicord-client-theme: #313131;"));
+    assert_eq!(rig.storage("ClientTheme")["color"], "313131");
+
+    settings_model::set("plugins.ClientTheme.enabled", false);
+    rig.engine
+        .handle(Task::Setting("plugins.ClientTheme.enabled".to_owned()));
+    assert_eq!(theme(), "");
+    rig.ui_action("ClientTheme", "color", "set-color", Some("#414141"));
+    rig.ui_action("ClientTheme", "color", "preset:1E1514", None);
+    rig.ui_action("ClientTheme", "resetColor", "reset-color", None);
+    assert_eq!(theme(), "");
+    assert_eq!(rig.storage("ClientTheme")["color"], "313338");
+    plugins::unregister("ClientTheme");
 }

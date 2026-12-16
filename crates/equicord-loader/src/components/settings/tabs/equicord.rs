@@ -103,7 +103,7 @@ fn invite() {
 }
 
 fn contributors() {
-    open(OsStr::new("https://github.com/Equicord/Equicord/graphs/contributors"));
+    open(OsStr::new("https://github.com/darkwinterr/r9inycord-phoenix/graphs/contributors"));
 }
 
 fn dismiss_top_notice(_: &'static str) {

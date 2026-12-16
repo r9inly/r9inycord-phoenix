@@ -20,15 +20,14 @@ use std::sync::{Condvar, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use serde_json::{Value, json};
 
 use crate::api::{ARC_TAG, settings_model};
 use crate::components::gpui::{self, Div, Gpui};
-use crate::utils::arm64::{self, Ins};
 #[cfg(target_os = "macos")]
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::{Callees, Image};
+use crate::utils::ops::{self, Op, Reg};
 
 static USER_AREA_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static CONTROL_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -479,40 +478,15 @@ fn locate_danger(image: &Image, control: usize) -> Result<usize, String> {
         .into_iter()
         .filter(|&target| calls.iter().filter(|&&call| call == target).count() >= 2)
         .filter_map(|target| {
-            let bytes = image.read(target, 0x80)?;
-            let offsets: Vec<usize> = if image.arm64 {
-                let code: Vec<Ins> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .map(|(i, word)| arm64::decode(u32::from_le_bytes(*word), target + i * 4))
-                    .collect();
-                let end = code.iter().position(|ins| matches!(ins, Ins::Ret))?;
-                code[..end]
-                    .iter()
-                    .filter_map(|ins| match *ins {
-                        Ins::Add { rd, rn, imm, .. } if rd != 31 && rn != 31 && imm >= 0x100 => Some(imm as usize),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                let code: Vec<_> = Decoder::with_ip(64, bytes, target as u64, DecoderOptions::NONE)
-                    .into_iter()
-                    .collect();
-                let end = code.iter().position(|ins| ins.mnemonic() == Mnemonic::Ret)?;
-                code[..end]
-                    .iter()
-                    .filter(|ins| {
-                        ins.mnemonic() == Mnemonic::Add
-                            && ins.op0_kind() == OpKind::Register
-                            && ins.op0_register() != Register::RSP
-                            && ins.op1_kind() == OpKind::Immediate32to64
-                            && ins.immediate64() >= 0x100
-                    })
-                    .map(|ins| ins.immediate64() as usize)
-                    .collect()
-            };
+            let code = ops::code(image, target, target + 0x80);
+            let end = code.iter().position(|insn| insn.op == Op::Return)?;
+            let offsets: Vec<usize> = code[..end]
+                .iter()
+                .filter_map(|insn| match insn.op {
+                    Op::Add { dst, src, imm } if dst != Reg::SP && src != Reg::SP && imm >= 0x100 => Some(imm as usize),
+                    _ => None,
+                })
+                .collect();
             match offsets[..] {
                 [danger, hover, normal] if danger != hover && hover != normal && danger != normal => Some(danger),
                 _ => None,
@@ -567,10 +541,6 @@ fn locate_tooltips(image: &Image, inline: Inline) -> Result<(usize, usize), Stri
     };
     Ok((settings, tooltip))
 }
-
-// ---------------------------------------------------------------------------
-// Native bridge API for JS plugins (MusicControls)
-// ---------------------------------------------------------------------------
 
 pub fn spotify_state_json() -> Value {
     ensure_spotify_poller();
@@ -690,10 +660,6 @@ pub fn set_external_music_state(val: &Value) {
     drop(guard);
     request_main_thread_redraw();
 }
-
-// ---------------------------------------------------------------------------
-// macOS Spotify Desktop AppleScript poller + album art loader
-// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
 static SPOTIFY_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -1041,10 +1007,6 @@ fn on_music_action_with_app(action: &'static str, app: *mut c_void) {
     crate::bridge::dispatch_event("equicord:music-action", json!({ "action": cmd }));
     Gpui::notify_current_view(app);
 }
-
-// ---------------------------------------------------------------------------
-// 1:1 MusicControls player card
-// ---------------------------------------------------------------------------
 
 fn render_music_control_btn(
     g: &Gpui,
@@ -1479,10 +1441,6 @@ fn pending_overlays(app: *mut c_void) -> Option<ActiveTrack> {
     }
     active_music_track()
 }
-
-// ---------------------------------------------------------------------------
-// Inline Mute/Deafen toolbar buttons (`equicord.ui.userArea`)
-// ---------------------------------------------------------------------------
 
 fn on_user_area_click(arg: &'static str) {
     let mut parts = arg.splitn(3, '\x1f');

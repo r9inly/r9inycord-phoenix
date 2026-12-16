@@ -76,7 +76,16 @@ pub fn locate_middle_click_tweaks(image: &Image) -> Result<MiddleClickTweaksTarg
     let mut gpui_refs = functions_referencing(image, b"gpui_macos::platform");
     gpui_refs.extend(functions_referencing(image, b"gpui_platform_macos::platform"));
     let plat_refs = functions_referencing(image, b"NSWorkspace found no application to open it");
-    let mac_hits: Vec<usize> = callers.iter().copied().filter(|f| gpui_refs.contains(f)).collect();
+    let mut mac_hits: Vec<usize> = callers.iter().copied().filter(|f| gpui_refs.contains(f)).collect();
+    // 2.0.101828 added a second gpui caller of openURL:, only open_url builds its NSURL with URLWithString:.
+    if mac_hits.len() > 1 {
+        let parse = functions_referencing(image, b"URLWithString:\0");
+        mac_hits.retain(|&function| {
+            image
+                .function_bounds(function)
+                .is_some_and(|(start, end)| image.calls_in(start, end).iter().any(|(_, to)| parse.contains(to)))
+        });
+    }
     let plat_hits: Vec<usize> = callers.iter().copied().filter(|f| plat_refs.contains(f)).collect();
     let [mac_open_url] = mac_hits[..] else {
         return Err(format!("MacPlatform::open_url not unique ({} matches)", mac_hits.len()));
@@ -131,6 +140,16 @@ fn locate_open_url(image: &Image) -> Result<OpenUrl, String> {
             .collect();
         found.sort_unstable();
         found.dedup();
+        // 2.0.101700 split the url opener from the file opener, both log the same failure.
+        if found.len() > 1 {
+            let urls: Vec<usize> = image
+                .find(b"Opening url: ")
+                .into_iter()
+                .flat_map(|at| image.lea_refs(at - 1))
+                .filter_map(|site| image.function_start(site))
+                .collect();
+            found.retain(|function| urls.contains(function));
+        }
         let [open_target] = found[..] else {
             return Err(format!("open_target not unique ({} matches)", found.len()));
         };

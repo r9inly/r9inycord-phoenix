@@ -1,13 +1,14 @@
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use iced_x86::Mnemonic;
-
-use super::locate::{external_callees_of, functions_referencing, read_u32, x86_body, x86_has_immediate};
+use super::locate::{external_callees_of, functions_referencing};
 use crate::plugin_api::audio_player;
-use crate::utils::arm64::{self, Ins};
+use crate::utils::arguments::{Abi, abi};
+use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Follow, Image, Own};
+use crate::utils::ops::{Cond, Op};
 
 static NATIVE_AUDIO_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PLAY_FLAG: AtomicBool = AtomicBool::new(false);
@@ -25,7 +26,7 @@ pub struct NativeAudioTargets {
 }
 
 fn hookable(image: &Image, targets: &NativeAudioTargets) -> Result<(), String> {
-    use crate::utils::arguments::{Abi, abi, forwards};
+    use crate::utils::arguments::forwards;
 
     if image.arm64 {
         return Ok(());
@@ -103,37 +104,42 @@ pub fn locate_native_audio(image: &Image) -> Result<NativeAudioTargets, String> 
             .into_iter()
             .filter(|c| sound_thread_helpers.contains(c))
             .count();
-        // On x86 canary the core reaches the sound thread through one helper, the players call it directly.
-        if (shared >= 2 || (!image.arm64 && shared == 1 && s0.contains(&f)))
-            && (!image.arm64 || image.call_refs(f).iter().any(|site| sound_module.contains(site)))
+        if (shared >= 2 || (shared == 1 && s0.contains(&f)))
+            && image.call_refs(f).iter().any(|site| sound_module.contains(site))
         {
-            hits.push(f);
+            hits.push((shared < 2, f));
         }
     }
     hits.sort_unstable();
     hits.dedup();
+    // On x86 canary the core reaches the sound thread through one helper, the players call it directly.
+    let one_helper = hits.first().is_some_and(|&(one, _)| one);
+    let hits: Vec<usize> = hits
+        .into_iter()
+        .filter(|&(one, _)| one == one_helper)
+        .map(|(_, f)| f)
+        .collect();
     let [play_bundled_core] = hits[..] else {
         return Err(format!("play_bundled_core not unique ({} matches)", hits.len()));
     };
 
     // Newer cores take a should-play bool in the old route slot and the route in the old fallback slot.
-    let play_flag = if image.arm64 {
-        image.function_bounds(play_bundled_core).is_some_and(|(s, e)| {
-            (s..e)
-                .step_by(4)
-                .map_while(|pc| read_u32(image, pc).map(|w| arm64::decode(w, pc)))
-                .take_while(|ins| !matches!(ins, Ins::Bl(_)))
-                .any(|ins| matches!(ins, Ins::Tbz { rt: 3, bit: 0, .. }))
-        })
-    } else {
-        x86_body(image, play_bundled_core).is_some_and(|(_, code)| {
-            let head: Vec<_> = code.iter().take_while(|ins| ins.mnemonic() != Mnemonic::Call).collect();
-            head.iter().any(|ins| ins.mnemonic() == Mnemonic::Test)
-                && !head
-                    .iter()
-                    .any(|ins| ins.mnemonic() == Mnemonic::Cmp && x86_has_immediate(ins, 2))
-        })
-    };
+    let slot = if abi(image) == Ok(Abi::Win64) { 4 } else { 3 };
+    let play_flag = image.function_bounds(play_bundled_core).is_some_and(|(s, e)| {
+        let tested = flow::walk(image, s, e, |insn, state| match (insn.op, state.test(insn)) {
+            (Op::Call(_), _) => ControlFlow::Break(false),
+            (_, Some(test))
+                if test.lhs == Value::Argument(slot) && matches!(test.cond, Cond::Equal | Cond::NotEqual) =>
+            {
+                ControlFlow::Break(matches!(
+                    (test.rhs, test.and),
+                    (Value::Constant(0), false) | (Value::Constant(1), true)
+                ))
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        tested == Some(true)
+    });
 
     Ok(NativeAudioTargets {
         play_bundled_core,
