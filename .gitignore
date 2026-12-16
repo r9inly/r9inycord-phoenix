@@ -1,0 +1,11 @@
+target/
+node_modules/
+dist/
+plugins/dist/
+installer/release/
+installer/payload/r9inycord.dll
+installer/payload/r9inycord-inject.exe
+installer/payload/libr9inycord.so
+installer/payload/libr9inycord.dylib
+.DS_Store
+*.log
