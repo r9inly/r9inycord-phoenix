@@ -29,6 +29,9 @@
       "LICENSE",
       "package.json"
     ],
+    "asarUnpack": [
+      "payload/**"
+    ],
     "directories": {
       "buildResources": "build",
       "output": "release"
