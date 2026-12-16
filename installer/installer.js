@@ -7,7 +7,7 @@ const { execFile } = require("child_process");
 
 const PLATFORM = (process.env.R9INYCORD_TEST && process.env.R9INYCORD_TEST_PLATFORM) || process.platform;
 const HOME = (process.env.R9INYCORD_TEST && process.env.R9INYCORD_TEST_HOME) || os.homedir();
-const PAYLOAD_DIR = path.join(__dirname, "payload");
+const PAYLOAD_DIR = path.join(__dirname, "payload").replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
 const INJECTOR_NAMES = { win32: "r9inycord-inject.exe", linux: "r9inycord-inject", darwin: "r9inycord-inject" };
 const LOADER_NAMES = { win32: "r9inycord.dll", linux: "libr9inycord.so", darwin: "libr9inycord.dylib" };
 
