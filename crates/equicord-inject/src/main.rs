@@ -157,17 +157,92 @@ mod branding;
 
 #[cfg(windows)]
 fn main() {
-    match std::env::args().nth(1).as_deref() {
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    // --install or --uninstall take an optional path after them, so the installer GUI can point
+    // the injector at the exact Phoenix the user chose. Without a path we auto-detect.
+    let path_arg = args.next().map(std::path::PathBuf::from);
+    match first.as_deref() {
         Some("--install") => report(
-            app_dir().and_then(|app| {
+            app_dir_or(path_arg).and_then(|app| {
                 let loader = std::env::current_exe().map_err(SetupError::NoInstallerPath)?;
                 install(&app, &loader.with_file_name("r9inycord.dll")).map(Some)
             }),
             "installed. Launch R9inycord 2 normally.",
         ),
-        Some("--uninstall") => report(app_dir().and_then(|app| uninstall(&app)), "uninstalled."),
+        Some("--uninstall") => report(app_dir_or(path_arg).and_then(|app| uninstall(&app)), "uninstalled."),
         _ => launch_and_inject(),
     }
+}
+
+#[cfg(windows)]
+fn app_dir_or(given: Option<std::path::PathBuf>) -> Result<std::path::PathBuf, SetupError> {
+    if let Some(p) = given {
+        return Ok(p);
+    }
+    if let Some(p) = std::env::var_os("EQUICORD_PHOENIX_APP") {
+        return Ok(std::path::PathBuf::from(p));
+    }
+    // Phoenix lives either in a standalone DiscordPhoenix install or inside the Stable/PTB/Canary
+    // Discord folders, under a phoenix-<version> subfolder next to the normal app-<version> ones.
+    if let Some(p) = find_phoenix_app() {
+        return Ok(p);
+    }
+    app_dir()
+}
+
+#[cfg(windows)]
+fn find_phoenix_app() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let base = std::path::PathBuf::from(local);
+    let standalone = base.join("DiscordPhoenix").join("app");
+    if standalone.join("Discord.exe").is_file() {
+        return Some(standalone);
+    }
+    let mut best: Option<(String, std::path::PathBuf)> = None;
+    for root in ["Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment"] {
+        let dir = base.join(root);
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("phoenix-") {
+                continue;
+            }
+            let path = entry.path();
+            // Any discord exe in this folder — Phoenix is installed as Discord.exe/DiscordPTB.exe/...
+            let has_exe = ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "DiscordDevelopment.exe"]
+                .into_iter()
+                .any(|n| path.join(n).is_file());
+            if !has_exe {
+                continue;
+            }
+            match &best {
+                None => best = Some((name, path)),
+                Some((cur, _)) if version_newer(&name, cur) => best = Some((name, path)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(windows)]
+fn version_newer(a: &str, b: &str) -> bool {
+    fn parts(s: &str) -> Vec<u32> {
+        s.strip_prefix("phoenix-")
+            .unwrap_or(s)
+            .split('.')
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
+    }
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
 }
 
 #[cfg(windows)]

@@ -25,41 +25,72 @@ function dataDir() {
   return path.join(process.env.XDG_DATA_HOME || path.join(HOME, ".local", "share"), "r9inycord");
 }
 
-// Where Discord Phoenix puts itself. On Windows, Phoenix installs to %LOCALAPPDATA%\DiscordPhoenix\app.
-function phoenixAppDir() {
-  if (PLATFORM === "win32") {
-    const local = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
-    return path.join(local, "DiscordPhoenix", "app");
+// Natural version compare for strings like "phoenix-2.0.101321"
+function cmpVersion(a, b) {
+  const parts = s => String(s).replace(/^phoenix-/, "").split(".").map(x => parseInt(x, 10) || 0);
+  const pa = parts(a), pb = parts(b);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x - y;
   }
-  if (PLATFORM === "darwin") {
-    return "/Applications/Discord Phoenix.app";
-  }
-  return null;
+  return 0;
 }
 
-function phoenixExe(appDir) {
-  if (PLATFORM === "win32") return path.join(appDir, "Discord.exe");
-  if (PLATFORM === "darwin") return path.join(appDir, "Contents", "MacOS", "Discord");
-  return null;
+// Discord Phoenix lives either in a standalone %LOCALAPPDATA%\DiscordPhoenix\app folder (rare),
+// or as a phoenix-X.Y.Z subfolder inside the normal Discord/PTB/Canary install (when the user
+// flips the Phoenix switch inside Discord). We try both.
+function phoenixInstalls() {
+  const found = [];
+  if (PLATFORM === "win32") {
+    const local = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
+    const standalone = path.join(local, "DiscordPhoenix", "app");
+    if (exists(path.join(standalone, "Discord.exe"))) {
+      found.push({ branch: "Discord Phoenix", resources: standalone, exe: path.join(standalone, "Discord.exe"), version: "standalone" });
+    }
+    const branches = [
+      { root: "Discord", name: "Discord", exes: ["Discord.exe"] },
+      { root: "DiscordPTB", name: "Discord PTB", exes: ["DiscordPTB.exe", "Discord.exe"] },
+      { root: "DiscordCanary", name: "Discord Canary", exes: ["DiscordCanary.exe", "Discord.exe"] },
+      { root: "DiscordDevelopment", name: "Discord Development", exes: ["DiscordDevelopment.exe", "Discord.exe"] }
+    ];
+    for (const b of branches) {
+      const root = path.join(local, b.root);
+      let kids = [];
+      try { kids = fs.readdirSync(root).filter(n => n.startsWith("phoenix-")); } catch { continue; }
+      // newest Phoenix in each branch
+      kids.sort((a, c) => cmpVersion(c, a));
+      for (const k of kids) {
+        const dir = path.join(root, k);
+        const exe = b.exes.map(n => path.join(dir, n)).find(exists);
+        if (exe) {
+          found.push({ branch: b.name, resources: dir, exe, version: k.replace("phoenix-", "") });
+          break;
+        }
+      }
+    }
+  } else if (PLATFORM === "darwin") {
+    const app = "/Applications/Discord Phoenix.app";
+    const exe = path.join(app, "Contents", "MacOS", "Discord");
+    if (exists(exe)) found.push({ branch: "Discord Phoenix", resources: app, exe, version: "standalone" });
+  }
+  return found;
 }
 
 function findInstalls() {
-  const appDir = phoenixAppDir();
-  if (!appDir) return [];
-  const exe = phoenixExe(appDir);
-  if (!exists(exe)) return [];
-  const loader = path.join(appDir, LOADER_NAMES[PLATFORM] || "");
-  const status = exists(loader) ? "r9inycord" : "clean";
-  return [{
-    name: "Discord Phoenix",
-    data: "discordphoenix",
-    resources: appDir,
-    exe,
-    status,
-  }];
+  return phoenixInstalls().map(p => {
+    const loader = path.join(p.resources, LOADER_NAMES[PLATFORM] || "");
+    return {
+      name: p.branch,
+      data: p.branch.toLowerCase().replace(/\s+/g, ""),
+      resources: p.resources,
+      exe: p.exe,
+      version: p.version,
+      status: exists(loader) ? "r9inycord" : "clean"
+    };
+  });
 }
 
-// Build-time dev check: payload exists?
 function checkPayload() {
   const inj = path.join(PAYLOAD_DIR, INJECTOR_NAMES[PLATFORM] || "");
   const ld = path.join(PAYLOAD_DIR, LOADER_NAMES[PLATFORM] || "");
@@ -69,24 +100,21 @@ function checkPayload() {
   return missing;
 }
 
-async function closeDiscord() {
+async function closeDiscord(entry) {
+  const exe = path.basename(entry.exe);
   if (PLATFORM === "win32") {
-    await run("taskkill", ["/F", "/IM", "Discord.exe"]);
+    await run("taskkill", ["/F", "/IM", exe]);
   } else if (PLATFORM === "darwin") {
     await run("osascript", ["-e", 'tell application "Discord" to quit']);
-  } else {
-    await run("pkill", ["-f", "Discord"]);
   }
-  // Give the OS a moment to release the files
-  await new Promise(r => setTimeout(r, 1200));
+  await new Promise(r => setTimeout(r, 1500));
 }
 
 function reopenDiscord(entry) {
-  if (PLATFORM === "win32") {
-    execFile(entry.exe, [], { detached: true, stdio: "ignore" }).unref?.();
-  } else if (PLATFORM === "darwin") {
-    execFile("open", [entry.resources], { detached: true });
-  }
+  try {
+    const child = require("child_process").spawn(entry.exe, [], { detached: true, stdio: "ignore" });
+    child.unref?.();
+  } catch {}
 }
 
 function injector() {
@@ -96,10 +124,10 @@ function injector() {
 async function install(entry) {
   const missing = checkPayload();
   if (missing.length) throw new Error(`The installer is missing: ${missing.join(", ")}. Please download a fresh copy.`);
-  await closeDiscord();
-  const res = await run(injector(), ["--install"]);
-  if (res.err) {
-    const detail = (res.stderr || res.stdout || res.err.message || "").trim();
+  await closeDiscord(entry);
+  const res = await run(injector(), ["--install", entry.resources]);
+  if (res.err || /^(error|fail)/i.test((res.stdout || "").trim())) {
+    const detail = (res.stderr || res.stdout || res.err?.message || "").trim();
     throw new Error(`Install failed. ${detail}`);
   }
   reopenDiscord(entry);
@@ -107,8 +135,8 @@ async function install(entry) {
 }
 
 async function uninstall(entry) {
-  await closeDiscord();
-  const res = await run(injector(), ["--uninstall"]);
+  await closeDiscord(entry);
+  const res = await run(injector(), ["--uninstall", entry.resources]);
   if (res.err) {
     const detail = (res.stderr || res.stdout || res.err.message || "").trim();
     throw new Error(`Uninstall failed. ${detail}`);
@@ -118,7 +146,6 @@ async function uninstall(entry) {
 }
 
 async function repair(entry) {
-  // For Phoenix, repair is just running install again.
   return install(entry);
 }
 

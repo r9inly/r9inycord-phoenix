@@ -44,22 +44,27 @@ function state() {
     version: app.getVersion(), os: process.platform, glass: GLASS,
     local: inst.localVersion(), latest: inst.payloadVersion(),
     dataDir: inst.dataDir(),
-    installs: installs.map(({ resources, exe, ...rest }) => rest)
+    installs: installs.map(({ exe, ...rest }) => rest)
   };
 }
 
-function target() {
+function target(body) {
   const installs = inst.findInstalls();
-  if (!installs.length) throw new Error("Discord Phoenix isn't installed. Install it from Discord first, open it once, then try again.");
+  if (!installs.length) throw new Error("Discord Phoenix isn't installed. Open Discord, turn Phoenix on in Settings, open Phoenix once, then try again.");
+  if (body && body.path) {
+    const picked = installs.find(i => i.resources === body.path);
+    if (!picked) throw new Error("That Phoenix install wasn't found. Click Rescan.");
+    return picked;
+  }
   return installs[0];
 }
 
 const api = {
   state: () => state(),
   ping: () => ({ ok: true }),
-  install: async () => { await inst.install(target()); return { ok: true }; },
-  uninstall: async () => { await inst.uninstall(target()); return { ok: true }; },
-  repair: async () => { await inst.repair(target()); return { ok: true }; },
+  install: async (body) => { await inst.install(target(body)); return { ok: true }; },
+  uninstall: async (body) => { await inst.uninstall(target(body)); return { ok: true }; },
+  repair: async (body) => { await inst.repair(target(body)); return { ok: true }; },
   opendir: async () => { require("fs").mkdirSync(inst.dataDir(), { recursive: true }); await shell.openPath(inst.dataDir()); return { ok: true }; },
   openurl: (b) => {
     const urls = {
