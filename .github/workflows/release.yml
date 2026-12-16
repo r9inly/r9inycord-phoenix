@@ -59,6 +59,7 @@ jobs:
                   path: |
                       r9inycord-phoenix-windows.zip
                       installer/release/R9inycord2.Phoenix.Installer.exe
+                      target/release/r9inycord.dll
 
     release:
         needs: build
@@ -77,6 +78,7 @@ jobs:
                   gh release create "$TAG" \
                     r9inycord-phoenix-windows.zip \
                     installer/release/R9inycord2.Phoenix.Installer.exe \
+                    target/release/r9inycord.dll \
                     --target "$GITHUB_SHA" \
                     --title "R9inycord 2 for Phoenix $TAG" \
                     --notes "$NOTES"

@@ -121,7 +121,7 @@ pub(crate) fn module() -> Result<PathBuf, &'static str> {
     };
     match len {
         1..1024 => Ok(PathBuf::from(OsString::from_wide(&name[..len]))),
-        _ => Err("Could not find the loaded equicord.dll."),
+        _ => Err("Could not find the loaded r9inycord.dll."),
     }
 }
 
