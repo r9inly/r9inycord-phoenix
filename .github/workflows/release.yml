@@ -14,7 +14,7 @@ permissions:
     contents: write
 
 jobs:
-    build-windows:
+    build:
         runs-on: windows-latest
         steps:
             - uses: actions/checkout@v4
@@ -28,9 +28,9 @@ jobs:
             - uses: Swatinem/rust-cache@v2
             - name: Bundle plugins
               run: pnpm --dir plugins install --frozen-lockfile && pnpm --dir plugins run bundle
-            - name: Build
+            - name: Build loader and injector
               run: cargo build --release -p equicord-loader -p equicord-inject
-            - name: Package
+            - name: Package raw files
               shell: bash
               run: |
                   mkdir r9inycord-phoenix-windows
@@ -38,22 +38,45 @@ jobs:
                   cp target/release/equicord-inject.exe r9inycord-phoenix-windows/r9inycord-inject.exe
                   cp README.md LICENSE NOTICE r9inycord-phoenix-windows/
                   7z a r9inycord-phoenix-windows.zip r9inycord-phoenix-windows
+            - name: Stage installer payload
+              shell: bash
+              env:
+                  TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
+              run: |
+                  mkdir -p installer/payload
+                  cp target/release/r9inycord.dll installer/payload/
+                  cp target/release/equicord-inject.exe installer/payload/r9inycord-inject.exe
+                  node -e "require('fs').writeFileSync('installer/payload/update.json', JSON.stringify({version: process.env.TAG.replace(/^v/, '')}, null, 2))"
+            - name: Install installer deps
+              working-directory: installer
+              run: npm ci --no-audit --no-fund
+            - name: Build Windows installer
+              working-directory: installer
+              run: npx electron-builder --win portable --publish never
             - uses: actions/upload-artifact@v4
               with:
-                  name: windows
-                  path: r9inycord-phoenix-windows.zip
+                  name: release-files
+                  path: |
+                      r9inycord-phoenix-windows.zip
+                      installer/release/R9inycord2.Phoenix.Installer.exe
 
     release:
-        needs: build-windows
+        needs: build
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v4
             - uses: actions/download-artifact@v4
               with:
-                  name: windows
+                  name: release-files
             - name: Publish
               env:
                   GH_TOKEN: ${{ github.token }}
                   TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
                   NOTES: ${{ github.event.head_commit.message || 'Build from main' }}
-              run: gh release create "$TAG" r9inycord-phoenix-windows.zip --target "$GITHUB_SHA" --title "R9inycord 2 Phoenix $TAG" --notes "$NOTES"
+              run: |
+                  gh release create "$TAG" \
+                    r9inycord-phoenix-windows.zip \
+                    installer/release/R9inycord2.Phoenix.Installer.exe \
+                    --target "$GITHUB_SHA" \
+                    --title "R9inycord 2 for Phoenix $TAG" \
+                    --notes "$NOTES"

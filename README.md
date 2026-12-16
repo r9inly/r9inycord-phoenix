@@ -22,9 +22,10 @@
 ## Install
 
 1. Install Discord Phoenix and open it once.
-2. Download the latest build from [Releases](https://github.com/darkwinterr/r9inycord-phoenix/releases/latest).
-3. Extract the zip and run `r9inycord-inject.exe --install`.
-4. Close Discord Phoenix fully and reopen it.
+2. Download **R9inycord2.Phoenix.Installer.exe** from the [latest release](https://github.com/darkwinterr/r9inycord-phoenix/releases/latest).
+3. Run it, click **Install R9inycord 2**, and Discord Phoenix restarts by itself.
+
+If you'd rather install from the command line, download `r9inycord-phoenix-windows.zip` instead, extract it, and run `r9inycord-inject.exe --install`.
 
 ## Building from source
 

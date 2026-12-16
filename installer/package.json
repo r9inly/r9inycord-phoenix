@@ -1,0 +1,45 @@
+{
+  "name": "r9inycord-phoenix-installer",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Installs R9inycord 2 into Discord Phoenix.",
+  "license": "GPL-3.0-or-later",
+  "author": "darkwinterr",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/run.js",
+    "dist:win": "electron-builder --win portable",
+    "dist:mac": "electron-builder --mac zip"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "quest.raincord.r9inycord-phoenix-installer",
+    "productName": "R9inycord 2 for Phoenix Installer",
+    "files": [
+      "main.js",
+      "preload.js",
+      "installer.js",
+      "ui/**",
+      "payload/**",
+      "LICENSE",
+      "package.json"
+    ],
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "win": {
+      "target": "portable",
+      "icon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "R9inycord2.Phoenix.Installer.exe"
+    }
+  },
+  "productName": "R9inycord 2 for Phoenix Installer"
+}
