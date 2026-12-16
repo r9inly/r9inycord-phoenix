@@ -42,10 +42,7 @@
     },
     "portable": {
       "artifactName": "R9inycord2.Phoenix.Installer.exe"
-    },
-    "asarUnpack": [
-      "payload/**"
-    ]
+    }
   },
   "productName": "R9inycord 2 for Phoenix Installer"
 }
