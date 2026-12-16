@@ -424,7 +424,9 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
         })?;
     if val.allows_app_dir() {
         drop(patching);
-        branding::install(app, &exe).map_err(|err| SetupError::Write("R9inycord 2 branding", err))?;
+        if let Err(err) = branding::install(app, &exe) {
+            eprintln!("equicord-inject: could not apply R9inycord 2 branding: {err}");
+        }
         return Ok(Installed::AlreadyAllowsAppDir);
     }
     std::fs::write(app.join(load_config::RECORD), flags.record())
@@ -432,7 +434,9 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
     let patched = val.with_app_dir();
     write_flags(&exe, &mut patching, flags.offset, patched)?;
     drop(patching);
-    branding::install(app, &exe).map_err(|err| SetupError::Write("R9inycord 2 branding", err))?;
+    if let Err(err) = branding::install(app, &exe) {
+        eprintln!("equicord-inject: could not apply R9inycord 2 branding: {err}");
+    }
     Ok(Installed::Patched { from: val, to: patched })
 }
 
