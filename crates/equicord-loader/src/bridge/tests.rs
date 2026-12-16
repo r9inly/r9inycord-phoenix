@@ -375,7 +375,7 @@ fn work_left_in_promise_jobs_counts_against_the_time_limit() {
     let started = Instant::now();
     assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
     assert!(started.elapsed() < Duration::from_millis(50));
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert_eq!(log.matches("a before handler returned a promise").count(), 1);
     assert_eq!(log.matches("TestJobs: stopped until the next restart").count(), 1);
 }
@@ -390,7 +390,7 @@ fn jobs_that_queue_themselves_again_end_with_the_time_limit() {
     let started = Instant::now();
     assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
     assert!(started.elapsed() < Duration::from_secs(1));
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert_eq!(log.matches("TestChain: took too long and was interrupted").count(), 1);
 }
 
@@ -408,7 +408,7 @@ fn jobs_a_plugin_queues_while_loading_run_inside_its_own_load() {
     let started = Instant::now();
     assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Drop)));
     assert!(started.elapsed() < Duration::from_millis(50));
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert_eq!(
         log.matches("TestTop: failed to load: the work it queued while loading took too long")
             .count(),
@@ -914,7 +914,7 @@ fn bundled_plugins_load_and_start() {
         );
         plugins::unregister(&name);
     }
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert!(
         !log.contains("failed to load")
             && !log.contains("took too long")
@@ -2555,7 +2555,7 @@ fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
     );
 
     // Guard against hitting the 100ms BEFORE_LIMIT in release builds (debug builds are slower, so warn if > 80ms).
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert!(
         !log.contains("took too long"),
         "plugin timed out on large READY:\n{log}"
@@ -4099,7 +4099,7 @@ fn gateway_enrichment_batch3_latency_tidal_magnet_highlighter_universal_mention_
             .ends_with('\u{200b}')
     );
 
-    let gh = json!({ "content": "see https://github.com/darkwinterr/r9inycord-phoenix" }).to_string();
+    let gh = json!({ "content": "see https://github.com/Equicord/Equicord-2" }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &gh) else {
         panic!("expected UrlHighlighter badge");
     };
@@ -8779,7 +8779,7 @@ fn a_push_takes_what_is_newer_and_sends_only_what_changed() {
     assert_eq!(rig.storage("TestPush")["out"], json!({ "got": "cloud" }));
     let sent = SENT.lock().unwrap();
     assert_eq!(*sent, [vec!["settings", "dataStore"], vec!["settings"]]);
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap();
     assert!(!log.contains("Sync failed"), "{log}");
 }
 
@@ -8913,7 +8913,7 @@ fn a_pull_without_force_takes_only_what_is_new() {
         rig.storage("TestPull")["out"],
         json!({ "first": true, "again": false, "forced": true })
     );
-    let log = std::fs::read_to_string(rig.home.join("r9inycord.log")).unwrap();
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap();
     let toasts: Vec<&str> = log.lines().filter(|line| line.contains("notification[")).collect();
     assert_eq!(toasts.len(), 1, "{toasts:?}");
     assert!(toasts[0].contains("up to date"), "{toasts:?}");
