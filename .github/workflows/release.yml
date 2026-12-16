@@ -1,0 +1,59 @@
+name: Release
+
+on:
+    push:
+        branches:
+            - main
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Version tag (e.g. v0.1.0). Leave empty for the next number."
+                required: false
+
+permissions:
+    contents: write
+
+jobs:
+    build-windows:
+        runs-on: windows-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 10
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+            - name: Bundle plugins
+              run: pnpm --dir plugins install --frozen-lockfile && pnpm --dir plugins run bundle
+            - name: Build
+              run: cargo build --release -p equicord-loader -p equicord-inject
+            - name: Package
+              shell: bash
+              run: |
+                  mkdir r9inycord-phoenix-windows
+                  cp target/release/r9inycord.dll r9inycord-phoenix-windows/
+                  cp target/release/equicord-inject.exe r9inycord-phoenix-windows/r9inycord-inject.exe
+                  cp README.md LICENSE NOTICE r9inycord-phoenix-windows/
+                  7z a r9inycord-phoenix-windows.zip r9inycord-phoenix-windows
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: windows
+                  path: r9inycord-phoenix-windows.zip
+
+    release:
+        needs: build-windows
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: windows
+            - name: Publish
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
+                  NOTES: ${{ github.event.head_commit.message || 'Build from main' }}
+              run: gh release create "$TAG" r9inycord-phoenix-windows.zip --target "$GITHUB_SHA" --title "R9inycord 2 Phoenix $TAG" --notes "$NOTES"
