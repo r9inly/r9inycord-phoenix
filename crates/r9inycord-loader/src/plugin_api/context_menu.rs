@@ -27,7 +27,7 @@ use crate::utils::arm64::{self, Ins};
 use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Bounded, Callees, Follow, Image, Own, Slots, Survivors, choose};
-use crate::utils::ops::{self, Mem, Op, Operand, Target};
+use crate::utils::ops::{self, Compared, Flags, Mem, Op, Operand, Target};
 
 const ENTRY_LIMIT: usize = 0x400;
 const ITEM_OFFSET: usize = 0x20;
@@ -41,6 +41,7 @@ const MAX_LABEL_BYTES: usize = 256;
 const MAX_SUBMENU_DEPTH: u8 = 4;
 const MOST_LABELS_PER_ROW: usize = 8;
 pub const OPEN_EVENT: &str = "equicord:context-menu-open";
+pub const PATCH_EVENT: &str = "equicord:context-menu-patch";
 // Menus are rebuilt on every frame they are open, so a new opening is a new context or a pause in the builds.
 const OPENING_GAP: Duration = Duration::from_millis(500);
 
@@ -93,6 +94,7 @@ const LEYLINE_ID_PREFIX: &str = "equicord-menu-";
 
 static MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MENU_EXTEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static TEXTAREA_MENU: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static GUILD_CLICK_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -142,6 +144,7 @@ struct Opening {
 }
 
 static OPENINGS: Mutex<Option<HashMap<String, Opening>>> = Mutex::new(None);
+static PATCH_OPENINGS: Mutex<Option<HashMap<String, Opening>>> = Mutex::new(None);
 
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -286,6 +289,152 @@ fn patch_menu(target: &str, entries: &mut Vec<MenuEntry>, ctx: &extensions::Live
             entries.push(separator_entry());
         }
         entries.extend(group.into_iter().map(|child| child.entry));
+    }
+    true
+}
+
+/// Asks the TS plugins with patches for this menu once per opening and lays the rows out as they answered.
+fn js_patch_menu(target: &str, entries: &mut Vec<MenuEntry>, ctx: &extensions::LiveUiContext) -> bool {
+    if !gateway::has_before(PATCH_EVENT) {
+        return false;
+    }
+    // SAFETY: a `MenuEntry` starts with its tag, 4 is a separator.
+    let is_separator = |entry: &MenuEntry| unsafe { entry.0.as_ptr().cast::<u64>().read_unaligned() } == 4;
+    let children: Vec<MenuChild> = entries.iter().map(|&entry| MenuChild::read(entry)).collect();
+    let key = [ctx.channel_id, ctx.guild_id, ctx.user_id, ctx.message_id];
+    let now = Instant::now();
+    let known = PATCH_OPENINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get_mut(target)
+        .filter(|opening| opening.ctx == key && now.duration_since(opening.seen) < OPENING_GAP)
+        .map(|opening| {
+            opening.seen = now;
+            opening.answers.clone()
+        });
+    let answers = known.unwrap_or_else(|| {
+        let mut groups = vec![Vec::new()];
+        for (index, (entry, child)) in entries.iter().zip(&children).enumerate() {
+            if is_separator(entry) {
+                groups.push(Vec::new());
+            } else if let Some(group) = groups.last_mut() {
+                group.push(json!({ "id": child.id, "label": child.label, "native": index }));
+            }
+        }
+        let mut navs = vec![target];
+        navs.extend(nav_ids(target));
+        let mut payload = json!({ "navId": target, "navIds": navs, "children": groups });
+        for (name, id) in [
+            ("channelId", ctx.channel_id),
+            ("guildId", ctx.guild_id),
+            ("userId", ctx.user_id),
+            ("messageId", ctx.message_id),
+        ] {
+            if id != 0 {
+                payload[name] = json!(id.to_string());
+            }
+        }
+        let layout = match gateway::local(PATCH_EVENT, payload.to_string()) {
+            Some(Verdict::Replace(next)) => serde_json::from_str::<serde_json::Value>(&next)
+                .map(|mut next| next["children"].take())
+                .unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        let natives: Vec<_> = children.iter().map(|child| json!([child.id, child.label])).collect();
+        let answers = json!({ "children": layout, "natives": natives });
+        PATCH_OPENINGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                target.to_owned(),
+                Opening {
+                    ctx: key,
+                    seen: now,
+                    answers: answers.clone(),
+                },
+            );
+        answers
+    });
+    let Some(groups) = answers["children"].as_array() else {
+        return false;
+    };
+    let item_new = MENU_ITEM_NEW.load(Ordering::Relaxed);
+    let mut free: Vec<Option<MenuEntry>> = entries.drain(..).map(Some).collect();
+    let mut added = 0;
+    for group in groups.iter().filter_map(serde_json::Value::as_array) {
+        let mut rows = Vec::new();
+        for row in group {
+            if let Some(index) = row["native"].as_u64() {
+                // Rows are found again by what they showed, as a menu can be patched twice.
+                let native = &answers["natives"][index as usize];
+                let (id, label) = (native[0].as_str(), native[1].as_str());
+                let found = free.iter().zip(&children).position(|(entry, child)| {
+                    entry.as_ref().is_some_and(|entry| !is_separator(entry))
+                        && child.id.as_deref() == id
+                        && (child.label.as_deref() == label || child.label.as_deref() == row["label"].as_str())
+                });
+                let Some((at, mut entry)) = found.and_then(|at| Some((at, free[at].take()?))) else {
+                    continue;
+                };
+                // SAFETY: a `MenuEntry` starts with its tag and holds a whole item for the tags matched here.
+                let item = match unsafe { entry.0.as_ptr().cast::<u64>().read_unaligned() } {
+                    2 => Some(ITEM_OFFSET),
+                    0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
+                    _ => None,
+                };
+                if let Some(item) = item
+                    && let Some(text) = row["label"]
+                        .as_str()
+                        .filter(|text| !text.is_empty() && Some(*text) != children[at].label.as_deref())
+                {
+                    // SAFETY: the label is a SharedString the row owns. Phoenix frees the new one with the row. The
+                    // old one gives up its count unless it is the last, which is leaked as there is no free here.
+                    unsafe {
+                        let at = entry.0.as_mut_ptr().add(item + ITEM_LABEL_OFFSET);
+                        let [tag, arc, _] = at.cast::<[usize; 3]>().read_unaligned();
+                        if tag as u8 == crate::api::ARC_TAG {
+                            let _ = AtomicUsize::from_ptr(arc as *mut usize).try_update(
+                                Ordering::Release,
+                                Ordering::Relaxed,
+                                |count| (count > 1).then(|| count - 1),
+                            );
+                        }
+                        at.cast::<SharedString>().write_unaligned(SharedString::owned(text));
+                    }
+                }
+                rows.push(entry);
+                continue;
+            }
+            let (Some(owner), Some(id), Some(label)) = (
+                row["owner"].as_str(),
+                row["id"].as_str(),
+                row["label"].as_str().map(str::trim).filter(|label| !label.is_empty()),
+            ) else {
+                continue;
+            };
+            if item_new == 0 || added >= MAX_INJECTED_ITEMS {
+                continue;
+            }
+            added += 1;
+            let submenu = row["children"].as_array().is_some_and(|c| !c.is_empty());
+            // SAFETY: `item_new` is the located row constructor.
+            rows.push(unsafe {
+                if submenu {
+                    build_submenu_entry(item_new, target, owner, id, "", 0, label, row)
+                } else {
+                    build_action_entry(item_new, target, owner, id, label, row)
+                }
+            });
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        if !entries.is_empty() {
+            entries.push(separator_entry());
+        }
+        entries.extend(rows);
     }
     true
 }
@@ -684,33 +833,28 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     None
 }
 
-fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
+/// The navIds of Equicord's web menus whose rows go into `menu_target`, besides its own.
+fn nav_ids(menu_target: &str) -> &'static [&'static str] {
     match menu_target {
-        "message" => matches!(entry_target, "message" | "" | "message-actions"),
-        "user-context" => matches!(
-            entry_target,
-            "user-context" | "user-profile-actions" | "user-profile-overflow-menu" | "avatar-edit-context"
-        ),
-        "channel-category-context" => {
-            matches!(entry_target, "channel-category-context" | "channel-context")
-        }
-        "channel-context" => matches!(
-            entry_target,
-            "channel-context" | "channel-mention-context" | "thread-context" | "forum-tag"
-        ),
-        "gdm-context" => matches!(entry_target, "gdm-context" | "channel-context"),
-        "guild-context" => matches!(entry_target, "guild-context" | "guild-header-popout" | "folder-context"),
-        "image-context" => matches!(
-            entry_target,
-            "image-context" | "attachment-context" | "attachment-link-context"
-        ),
-        "dev-context" => matches!(
-            entry_target,
-            "dev-context" | "role-context" | "guild-settings-role-context"
-        ),
-        "expression-picker" => matches!(entry_target, "expression-picker" | "forum-tag"),
-        other => entry_target == other,
+        "message" => &["", "message-actions"],
+        "user-context" => &[
+            "user-profile-actions",
+            "user-profile-overflow-menu",
+            "avatar-edit-context",
+        ],
+        "channel-category-context" => &["channel-context"],
+        "channel-context" => &["channel-mention-context", "thread-context", "forum-tag"],
+        "gdm-context" => &["channel-context"],
+        "guild-context" => &["guild-header-popout", "folder-context"],
+        "image-context" => &["attachment-context", "attachment-link-context"],
+        "dev-context" => &["role-context", "guild-settings-role-context"],
+        "expression-picker" => &["forum-tag"],
+        _ => &[],
     }
+}
+
+fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
+    entry_target == menu_target || nav_ids(menu_target).contains(&entry_target)
 }
 
 fn entry_label(ext: &extensions::ExtensionEntry) -> &str {
@@ -1174,29 +1318,48 @@ struct SubmenuRow<'a> {
 fn submenu_rows(act: &SubmenuAction, mut push: impl FnMut(Option<SubmenuRow>)) {
     let ctx = snapshotted_menu_context();
     let msg_ov = crate::api::state::message_override(ctx.message_id);
-    let Some(ext) = extensions::all_entries().into_iter().find(|e| {
+    let meta = match extensions::all_entries().into_iter().find(|e| {
         e.slot == "context_menu"
             && e.owner == act.owner
             && e.id == act.id
             && (e.target == act.target || e.target.is_empty())
-    }) else {
-        return;
+    }) {
+        Some(ext) => {
+            let answers = if ext.meta["render"] == true {
+                OPENINGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|openings| openings.values().max_by_key(|opening| opening.seen))
+                    .map(|opening| opening.answers.clone())
+                    .unwrap_or_default()
+            } else {
+                serde_json::Value::Null
+            };
+            let Some(ext) = answered(ext, &answers) else {
+                return;
+            };
+            ext.meta
+        }
+        None => {
+            let openings = PATCH_OPENINGS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(row) = openings
+                .as_ref()
+                .and_then(|openings| openings.get(&act.target))
+                .and_then(|opening| opening.answers["children"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_array)
+                .flatten()
+                .find(|row| row["owner"] == act.owner.as_str() && row["id"] == act.id.as_str())
+                .cloned()
+            else {
+                return;
+            };
+            row
+        }
     };
-    let answers = if ext.meta["render"] == true {
-        OPENINGS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|openings| openings.values().max_by_key(|opening| opening.seen))
-            .map(|opening| opening.answers.clone())
-            .unwrap_or_default()
-    } else {
-        serde_json::Value::Null
-    };
-    let Some(ext) = answered(ext, &answers) else {
-        return;
-    };
-    let mut current_children = ext.meta["children"].as_array();
+    let mut current_children = meta["children"].as_array();
     if !act.path.is_empty() {
         for seg in act.path.split('\x1f') {
             let Some(arr) = current_children else {
@@ -1574,7 +1737,7 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&
                 buf.push(entry);
             }
         }
-        let patched = patch_menu(target, &mut buf, &ctx);
+        let patched = patch_menu(target, &mut buf, &ctx) | js_patch_menu(target, &mut buf, &ctx);
         (added || patched || is_deleted_message).then_some((target, buf))
     }))
     .ok()
@@ -1802,111 +1965,16 @@ fn is_leaf_menu_item_new(image: &Image, func: usize, check: i64) -> bool {
     stores_ff && stores_color && stores_disabled
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn grow_size_arm64(image: &Image, grow_one: usize) -> Option<u64> {
-    image.read(grow_one, 0x20)?.as_chunks::<4>().0.iter().find_map(|word| {
-        match arm64::decode(u32::from_le_bytes(*word), 0) {
-            Ins::Mov { rd: 4, imm } if imm >= 0x100 => Some(imm),
-            _ => None,
+// grow_one passes the element size as argument 4 of its slow path.
+fn grow_size(image: &Image, grow_one: usize) -> Option<u64> {
+    flow::walk(image, grow_one, grow_one + 0x40, |insn, state| {
+        match state.argument(4) {
+            Value::Constant(size) if size >= 0x100 => ControlFlow::Break(Some(size)),
+            _ if insn.at >= grow_one + 0x20 => ControlFlow::Break(None),
+            _ => ControlFlow::Continue(()),
         }
     })
-}
-
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn locate_menu_from_entries_arm64(image: &Image, menu_from: usize) -> Result<usize, String> {
-    // `"search-result-menu-"` is stored as an inline GPUI SharedString (`0x13` + 19 ASCII bytes)
-    // inside the message menu opener right after it calls `build_message_context_menu`.
-    let opener_refs: Vec<usize> = image
-        .find(b"\x13search-result-menu-")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
-    let mut opener_funcs = Vec::new();
-    for site in opener_refs {
-        let Some((from, to)) = image.function_bounds(site) else {
-            continue;
-        };
-        if image
-            .calls_in(from, to)
-            .into_iter()
-            .any(|(_, t)| unwrap_tail(image, t) == menu_from)
-        {
-            opener_funcs.push((from, to, site));
-        }
-    }
-    opener_funcs.sort_unstable();
-    opener_funcs.dedup_by_key(|f| f.0);
-    let [(_, opener_to, menu_id_site)] = opener_funcs[..] else {
-        return Err(format!(
-            "message menu opener not unique ({} matches)",
-            opener_funcs.len()
-        ));
-    };
-
-    // Walk calls after the menu id literal to find the PopupMenu opener (`0x103bc1724`) which
-    // passes `(x0 = &sp[...], x8 = &sp[...])` directly into `Menu::from_entries`.
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    for (_, raw_target) in image.calls_in(menu_id_site, opener_to) {
-        queue.push_back((unwrap_tail(image, raw_target), 0usize));
-    }
-    let mut matches = Vec::new();
-    while let Some((func, depth)) = queue.pop_front() {
-        if depth > 3 || !visited.insert(func) {
-            continue;
-        }
-        let Some(((from, to), words)) = decode_func_arm64(image, func) else {
-            continue;
-        };
-        for win in words.windows(3) {
-            let sets_x8 = matches!(win[0].1, Ins::Add { rd: 8, rn: 31, .. });
-            let sets_x0 = matches!(win[1].1, Ins::Add { rd: 0, rn: 31, .. });
-            if sets_x8
-                && sets_x0
-                && let Ins::Bl(raw_callee) = win[2].1
-            {
-                let callee = unwrap_tail(image, raw_callee);
-                if let Some(((_, _), cwords)) = decode_func_arm64(image, callee) {
-                    let bl_count = cwords.iter().filter(|&&(_, ins)| matches!(ins, Ins::Bl(_))).count();
-                    if (8..=16).contains(&cwords.len()) && bl_count >= 2 {
-                        matches.push(callee);
-                    }
-                }
-            }
-        }
-        if to - from <= 0x140 {
-            for (_, raw_target) in image.calls_in(from, to) {
-                let next = unwrap_tail(image, raw_target);
-                if !(from..to).contains(&next) {
-                    queue.push_back((next, depth + 1));
-                }
-            }
-        }
-    }
-    matches.sort_unstable();
-    matches.dedup();
-    let [menu_from_entries] = matches[..] else {
-        return Err(format!("Menu::from_entries not unique ({} matches)", matches.len()));
-    };
-    // `Menu::from_entries` (24 callers) immediately delegates to the universal inner menu
-    // builder (56 callers, including direct message/channel/guild/user/image/role/folder/sound
-    // popup menus) with the exact same `(x0 = &mut Vec<MenuEntry>, x8 = sret)` ABI. Prefer the
-    // inner builder when uniquely identifiable as the first non-helper callee (`>= 0x40` bytes).
-    if let Some((from, to)) = image.function_bounds(menu_from_entries) {
-        let inner = image
-            .calls_in(from, to)
-            .into_iter()
-            .map(|(_, raw)| unwrap_tail(image, raw))
-            .find(|&callee| {
-                image
-                    .function_bounds(callee)
-                    .is_some_and(|(cf, ct)| cf == callee && ct.saturating_sub(cf) >= 0x40)
-            });
-        if let Some(inner_builder) = inner {
-            return Ok(inner_builder);
-        }
-    }
-    Ok(menu_from_entries)
+    .flatten()
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -2003,7 +2071,7 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
                 .any(|&(_, ins)| matches!(ins, Ins::StoreIndexed { size: 8, .. }));
             writes_sep.then_some(bl)
         });
-        if let Some((grow_one, size)) = grow.and_then(|grow_one| Some((grow_one, grow_size_arm64(image, grow_one)?)))
+        if let Some((grow_one, size)) = grow.and_then(|grow_one| Some((grow_one, grow_size(image, grow_one)?)))
             && words
                 .iter()
                 .any(|&(_, ins)| matches!(ins, Ins::Mov { imm, .. } if imm == size))
@@ -2043,7 +2111,7 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
             }
             for (_, raw_push) in image.calls_in(f_from, f_to) {
                 let push = unwrap_tail(image, raw_push);
-                if let Some(size) = grow_size_arm64(image, push).filter(|&size| {
+                if let Some(size) = grow_size(image, push).filter(|&size| {
                     words
                         .iter()
                         .any(|&(_, ins)| matches!(ins, Ins::Mov { rd, imm } if rd != 4 && imm == size))
@@ -2058,7 +2126,7 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
                     let Ins::Bl(grow_one) = ins else {
                         continue;
                     };
-                    let Some(size) = grow_size_arm64(image, grow_one) else {
+                    let Some(size) = grow_size(image, grow_one) else {
                         continue;
                     };
                     if push_words
@@ -2111,46 +2179,9 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
         return Err(format!("MenuItem::new not unique ({} matches)", item_news.len()));
     };
 
-    // 3. Locate `Menu::from_entries` (handles 54 popup menus: user, channel, guild, search,
-    //    image, role, folder, soundboard, etc.).
-    let menu_from_entries = locate_menu_from_entries_arm64(image, menu_from).or_else(|err| {
-        let [(gdm, gdm_end)] = image.functions_at_column(b"discord-desktop-friends/src/nav/menus/group_dm.rs", 15)[..]
-        else {
-            return Err(format!("{err}, and the group DM menu is not unique"));
-        };
-        let mut collapses: Vec<usize> = image
-            .calls_in(gdm, gdm_end)
-            .into_iter()
-            .map(|(_, raw)| unwrap_tail(image, raw))
-            .filter(|&callee| {
-                decode_func_arm64(image, callee).is_some_and(|(_, words)| {
-                    words
-                        .iter()
-                        .any(|&(_, ins)| matches!(ins, Ins::Mov { imm, .. } if imm as usize == entry_size))
-                        && words.iter().any(|&(_, ins)| {
-                            matches!(
-                                ins,
-                                Ins::Add {
-                                    rd: 31,
-                                    imm: -4,
-                                    flags: true,
-                                    ..
-                                }
-                            )
-                        })
-                })
-            })
-            .collect();
-        collapses.sort_unstable();
-        collapses.dedup();
-        match collapses[..] {
-            [collapse] => Ok(collapse),
-            _ => Err(format!(
-                "{err}, and {} separator collapses under the group DM menu",
-                collapses.len()
-            )),
-        }
-    })?;
+    // 3. Locate `Menu::from_entries` from the group DM menu.
+    let menu_from_entries = at_column(image, b"discord-desktop-friends/src/nav/menus/group_dm.rs", 15)
+        .and_then(|gdm| locate_from_entries(image, gdm, entry_size))?;
 
     // 4. Locate chat pane message context menu builder (`COPY_MESSAGE_LINK` ∩ `SPEAK_MESSAGE`)
     //    for passive message_id/channel_id capture, and its downstream `Vec<MenuEntry>::extend`
@@ -2309,17 +2340,7 @@ fn grow_one_x86(image: &Image, calls: impl Iterator<Item = (usize, usize)>) -> O
             std::iter::once((at, callee)).chain(push)
         })
         .find_map(|(at, grow)| {
-            let size = Decoder::with_ip(64, image.read(grow, 0x20)?, grow as u64, DecoderOptions::NONE)
-                .into_iter()
-                .find(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && matches!(ins.op1_kind(), OpKind::Immediate32 | OpKind::Immediate32to64)
-                        && (ins.op0_register() == Register::R8D
-                            || ins.op0_kind() == OpKind::Memory
-                                && ins.memory_base() == Register::RSP
-                                && ins.memory_displacement64() == 0x20)
-                })?
-                .immediate(1) as usize;
+            let size = grow_size(image, grow)? as usize;
             Decoder::with_ip(64, image.read(at, 0x20)?, at as u64, DecoderOptions::NONE)
                 .into_iter()
                 .skip(1)
@@ -2530,33 +2551,39 @@ fn extend_takes_iter(image: &Image, extend: usize, entry_size: usize) -> bool {
     })
 }
 
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn locate_from_entries_x86(image: &Image, gdm: usize, entry_size: usize) -> Result<usize, String> {
+fn locate_from_entries(image: &Image, gdm: usize, entry_size: usize) -> Result<usize, String> {
     let mut found: Vec<usize> = image
         .branches_of(gdm, OUTSIDE_CODE_CALLS)
         .into_iter()
         .filter_map(|(_, call)| {
-            let first = Decoder::with_ip(64, image.read(call, 16)?, call as u64, DecoderOptions::NONE).decode();
-            let target = match (first.mnemonic(), first.op0_kind()) {
-                (Mnemonic::Jmp, OpKind::NearBranch64) => first.near_branch_target() as usize,
-                (Mnemonic::Jmp, OpKind::Memory) if first.is_ip_rel_memory_operand() => {
-                    usize::from_le_bytes(image.read(first.ip_rel_memory_address() as usize, 8)?.try_into().ok()?)
-                }
+            let target = match ops::code(image, call, call + 16).first()?.op {
+                Op::Jump(Target::Direct(target)) => target,
+                Op::Jump(Target::Slot(slot)) => image.slot(slot, Slots::Unchecked)?,
                 _ => call,
             };
             let (start, end) = image
                 .function_bounds(target)
                 .filter(|&(start, end)| start == target && end - start <= 0x1000)?;
-            let (mut stride, mut separator) = (false, false);
-            for ins in Decoder::with_ip(64, image.read(start, end - start)?, start as u64, DecoderOptions::NONE) {
-                stride |=
-                    ins.mnemonic() == Mnemonic::Imul && ins.op_count() == 3 && ins.immediate(2) as usize == entry_size;
-                separator |= ins.mnemonic() == Mnemonic::Cmp
-                    && ins.op_count() == 2
-                    && !matches!(ins.op1_kind(), OpKind::Register | OpKind::Memory)
-                    && ins.immediate(1) == 4;
+            let separator = ops::code(image, start, end).iter().any(|insn| {
+                matches!(
+                    insn.op,
+                    Op::Compare {
+                        rhs: Operand::Imm(4),
+                        ..
+                    }
+                ) && matches!(insn.flags, Flags::Compared(Compared { and: false, .. }))
+            });
+            if !separator {
+                return None;
             }
-            (stride && separator).then_some(target)
+            flow::walk(image, start, end, |insn, state| match insn.op {
+                Op::Multiply { src, by, .. }
+                    if [state.value(src), state.operand(by)].contains(&Value::Constant(entry_size as u64)) =>
+                {
+                    ControlFlow::Break(target)
+                }
+                _ => ControlFlow::Continue(()),
+            })
         })
         .collect();
     found.sort_unstable();
@@ -3215,7 +3242,8 @@ type Rows = *mut RawVecMenuEntry;
 #[cfg(target_arch = "x86_64")]
 extern "C" fn record_menu_ids_x86(tramp: *const AtomicUsize, a1: usize, a2: usize, a3: usize, a4: usize) {
     if std::ptr::eq(tramp, &CHAT_MSG_MENU_TRAMP) {
-        record_chat_message_menu_ids(a1 as *const u8);
+        // The x86 context keeps the channel and message ids 0x10 further in than the arm64 one.
+        record_chat_message_menu_ids(a1.wrapping_add(0x10) as *const u8);
     } else if std::ptr::eq(tramp, &USER_MENU_TRAMP) {
         record_user_menu_ids(a1 as u64, a2, a3, a4 as *const u64);
     } else if std::ptr::eq(tramp, &CHANNEL_MENU_TRAMP) {
@@ -3813,7 +3841,7 @@ pub fn install(image: &Image) -> String {
     let from_entries = builders[3]
         .1
         .clone()
-        .and_then(|gdm| locate_from_entries_x86(image, gdm, entry_size));
+        .and_then(|gdm| locate_from_entries(image, gdm, entry_size));
     let leyline = builders[4]
         .1
         .clone()
@@ -3953,22 +3981,54 @@ mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins, Size};
 
+    fn row(id: &str) -> MenuEntry {
+        let mut entry = MenuEntry([0xff; ENTRY_LIMIT]);
+        entry.0[0..8].copy_from_slice(&2u64.to_le_bytes());
+        let at = ITEM_OFFSET + ITEM_ID_OFFSET;
+        entry.0[at] = id.len() as u8;
+        entry.0[at + 1..at + 1 + id.len()].copy_from_slice(id.as_bytes());
+        entry
+    }
+
+    fn ids(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|&entry| MenuChild::read(entry).id.unwrap_or_else(|| "-".to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn ts_patches_lay_out_the_rows_they_were_shown_and_find_them_again_on_a_second_pass() {
+        let handler = gateway::before(gateway::Owner::new(), PATCH_EVENT, |_, data| {
+            let mut data: serde_json::Value = serde_json::from_str(data).unwrap();
+            if data["navId"] != "ts-test-menu" {
+                return Verdict::Pass;
+            }
+            let mut groups = data["children"].take();
+            groups[0][0]["label"] = json!("Answer");
+            data["children"] = json!([[groups[1][1]], [groups[0][0], { "native": 99 }]]);
+            Verdict::Replace(data.to_string())
+        });
+        let mut entries = vec![
+            row("reply"),
+            separator_entry(),
+            row("copy-link"),
+            row("copy-id"),
+            separator_entry(),
+            row("delete"),
+        ];
+        let ctx = extensions::LiveUiContext::default();
+        assert!(js_patch_menu("ts-test-menu", &mut entries, &ctx));
+        assert_eq!(ids(&entries), ["copy-id", "-", "reply"]);
+        assert_eq!(MenuChild::read(entries[2]).label.as_deref(), Some("Answer"));
+        assert!(js_patch_menu("ts-test-menu", &mut entries, &ctx));
+        assert_eq!(ids(&entries), ["copy-id", "-", "reply"]);
+        assert_eq!(MenuChild::read(entries[2]).label.as_deref(), Some("Answer"));
+        gateway::remove(handler);
+    }
+
     #[test]
     fn patches_edit_groups_of_rows() {
-        fn row(id: &str) -> MenuEntry {
-            let mut entry = MenuEntry([0xff; ENTRY_LIMIT]);
-            entry.0[0..8].copy_from_slice(&2u64.to_le_bytes());
-            let at = ITEM_OFFSET + ITEM_ID_OFFSET;
-            entry.0[at] = id.len() as u8;
-            entry.0[at + 1..at + 1 + id.len()].copy_from_slice(id.as_bytes());
-            entry
-        }
-        fn ids(entries: &[MenuEntry]) -> Vec<String> {
-            entries
-                .iter()
-                .map(|&entry| MenuChild::read(entry).id.unwrap_or_else(|| "-".to_owned()))
-                .collect()
-        }
         fn patch(children: &mut Vec<Vec<MenuChild>>, _: &extensions::LiveUiContext) {
             let group = find_group_children_by_child_id(&["copy"], children, true).unwrap();
             group.retain(|child| child.id.as_deref() != Some("copy-link"));
@@ -4201,7 +4261,7 @@ mod tests {
                     assert!(!returns.is_empty(), "{variable}: no extend call after the message menu");
                     extend
                 });
-            let from_entries = locate_from_entries_x86(&image, builders[3].1.clone().unwrap(), entry_size)
+            let from_entries = locate_from_entries(&image, builders[3].1.clone().unwrap(), entry_size)
                 .unwrap_or_else(|err| panic!("{variable}: {err}"));
             pins.pin("rows.extend", extend.map(|at| Address(at - image.base)));
             pins.address("rows.from_entries", from_entries);

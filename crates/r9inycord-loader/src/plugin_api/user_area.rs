@@ -36,8 +36,8 @@ static SETTINGS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TOOLTIP_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MUTE: AtomicUsize = AtomicUsize::new(0);
 static INLINE: OnceLock<Inline> = OnceLock::new();
-static DANGER_OFFSET: AtomicUsize = AtomicUsize::new(0);
-static DANGER: AtomicU32 = AtomicU32::new(0);
+static COLOR_OFFSETS: OnceLock<[usize; 3]> = OnceLock::new();
+static COLORS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 #[cfg(target_arch = "x86_64")]
 static RENDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
@@ -55,16 +55,22 @@ const CONTROLS_ARGUMENTS: usize = 8;
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const RENDER_ARGUMENTS: usize = 7;
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_CARD_HOVERED: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_ANIMATING: AtomicBool = AtomicBool::new(false);
 static MUSIC_PLAYING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_TICKER_STARTED: AtomicBool = AtomicBool::new(false);
 static LAST_USER_PANELS_APP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "macos")]
 static REDRAW_QUEUED: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_TICKER_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_ICONS_REGISTERED: OnceLock<()> = OnceLock::new();
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_HOVER_ANIM: Mutex<Option<HoverAnimState>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static SPOTIFY_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -73,25 +79,37 @@ static EXTERNAL_MUSIC_STATE: Mutex<Option<MusicPlayerState>> = Mutex::new(None);
 static LYRICS_STATE: Mutex<Option<MusicLyricsState>> = Mutex::new(None);
 thread_local! {
     static BARE_BUTTON: Cell<bool> = const { Cell::new(false) };
+    #[cfg(target_arch = "x86_64")]
+    static IN_HOST_DETOUR: Cell<bool> = const { Cell::new(false) };
 }
 #[cfg(target_os = "macos")]
 const MOST_CACHED_ARTWORK: usize = 64;
 #[cfg(target_os = "macos")]
 static ARTWORK_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const HOVER_ANIM_SECS: f32 = 0.20;
 const MAX_TIME_LABEL_SECS: u64 = 10 * 60 * 60 - 1;
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const ICON_SHUFFLE: &str = "equicord/music/shuffle.svg";
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const ICON_PREV: &str = "equicord/music/prev.svg";
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const ICON_NEXT: &str = "equicord/music/next.svg";
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const ICON_REPEAT: &str = "equicord/music/repeat.svg";
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const SVG_SHUFFLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>"#;
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const SVG_PREV: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 6h2v12H6V6zm3.5 6 8.5 6V6l-8.5 6z"/></svg>"#;
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const SVG_NEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>"#;
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 const SVG_REPEAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>"#;
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn ensure_music_icons() {
     MUSIC_ICONS_REGISTERED.get_or_init(|| {
         crate::components::artwork::add(ICON_SHUFFLE, SVG_SHUFFLE);
@@ -101,6 +119,7 @@ fn ensure_music_icons() {
     });
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn wake_music_ticker() {
     if let Some((lock, cvar)) = MUSIC_TICKER_WAKE.get()
         && let Ok(mut seq) = lock.lock()
@@ -111,6 +130,7 @@ fn wake_music_ticker() {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 struct HoverAnimState {
     from: f32,
     to: f32,
@@ -118,6 +138,7 @@ struct HoverAnimState {
 }
 
 impl HoverAnimState {
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     fn sample(&self) -> (f32, bool) {
         let raw_t = (self.started.elapsed().as_secs_f32() / HOVER_ANIM_SECS).clamp(0.0, 1.0);
         // Smooth ease-out cubic matching Stable's `hoverOnly.css` slide transition.
@@ -184,6 +205,7 @@ fn request_main_thread_redraw() {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn ensure_music_ticker() {
     #[cfg(target_os = "macos")]
     {
@@ -219,6 +241,7 @@ fn ensure_music_ticker() {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_card_hover(inside: bool, app: *mut c_void) {
     if let Ok(mut guard) = MUSIC_HOVER_ANIM.lock() {
         let cur = guard.map(|a| a.sample().0).unwrap_or(if inside { 0.0 } else { 1.0 });
@@ -235,6 +258,7 @@ fn on_music_card_hover(inside: bool, app: *mut c_void) {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 struct MusicPlayerState {
     service: String,
     track_id: String,
@@ -255,9 +279,11 @@ struct MusicPlayerState {
     repeating: bool,
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 type ActiveTrack = (MusicPlayerState, bool, bool);
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 struct MusicLyricsState {
     track_id: String,
     line_label: String,
@@ -469,9 +495,9 @@ fn locate_inline(image: &Image) -> Result<Inline, String> {
 }
 
 // The account control's icon color comes from a small pick that returns the theme's danger, hover or normal field.
-fn locate_danger(image: &Image, control: usize) -> Result<usize, String> {
+fn locate_colors(image: &Image, control: usize) -> Result<[usize; 3], String> {
     let calls = image.callees(control, Callees::CODE_CALLS);
-    let found: Vec<usize> = calls
+    let found: Vec<[usize; 3]> = calls
         .iter()
         .copied()
         .collect::<BTreeSet<usize>>()
@@ -488,18 +514,20 @@ fn locate_danger(image: &Image, control: usize) -> Result<usize, String> {
                 })
                 .collect();
             match offsets[..] {
-                [danger, hover, normal] if danger != hover && hover != normal && danger != normal => Some(danger),
+                [danger, hover, normal] if danger != hover && hover != normal && danger != normal => {
+                    Some([danger, hover, normal])
+                }
                 _ => None,
             }
         })
         .collect();
-    let [danger] = found[..] else {
+    let [colors] = found[..] else {
         return Err(format!(
             "the account control's color pick not unique ({} matches)",
             found.len()
         ));
     };
-    Ok(danger)
+    Ok(colors)
 }
 
 // The settings button and the account control each set one tooltip, with a setter that allocates it and then
@@ -843,6 +871,7 @@ fn ensure_spotify_poller() {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn run_spotify_applescript(script: String) {
     std::thread::spawn(move || {
         let _ = std::process::Command::new("/usr/bin/osascript")
@@ -858,10 +887,12 @@ fn run_spotify_applescript(script: String) {
     });
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_left_click(action: &'static str, app: *mut c_void) {
     on_music_action_with_app(action, app);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_seek(pct: f32, app: *mut c_void) {
     let pct = f64::from(pct.clamp(0.0, 1.0));
     let is_spotify = SPOTIFY_STATE
@@ -895,6 +926,7 @@ fn on_music_seek(pct: f32, app: *mut c_void) {
     Gpui::notify_current_view(app);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_action_with_app(action: &'static str, app: *mut c_void) {
     let is_spotify = SPOTIFY_STATE
         .lock()
@@ -1008,6 +1040,7 @@ fn on_music_action_with_app(action: &'static str, app: *mut c_void) {
     Gpui::notify_current_view(app);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn render_music_control_btn(
     g: &Gpui,
     action: &'static str,
@@ -1032,6 +1065,7 @@ fn render_music_control_btn(
     g.child(btn, glyph)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn render_lyrics_strip(g: &Gpui, line: &str) -> Div {
     let strip = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
@@ -1055,6 +1089,7 @@ fn render_lyrics_strip(g: &Gpui, line: &str) -> Div {
     g.child(g.child(strip, note), txt)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn active_music_track() -> Option<ActiveTrack> {
     if !settings_model::get_or("plugins.MusicControls.enabled", false) {
         return None;
@@ -1101,6 +1136,7 @@ fn active_music_track() -> Option<ActiveTrack> {
     Some((track, show_player, show_lyrics))
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, show_lyrics: bool) -> Div {
     let is_tidal = track.service == "Tidal";
 
@@ -1424,6 +1460,7 @@ fn on_user_area_right_click(arg: &'static str, _app: *mut c_void) {
 /// directly onto `UserPanels`'s own live `Div` — leaving Phoenix's native `justjxke` account bar 100%
 /// untouched in place.
 #[cfg(target_arch = "aarch64")]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn attach_user_panels_overlays(orig_any: [u64; 4], app: *mut c_void) {
     let Some((track, show_player, show_lyrics)) = pending_overlays(app) else {
         return;
@@ -1432,6 +1469,7 @@ pub fn attach_user_panels_overlays(orig_any: [u64; 4], app: *mut c_void) {
     let _ = g.append_to_any_div(orig_any, || build_music_player_div(&g, track, show_player, show_lyrics));
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn pending_overlays(app: *mut c_void) -> Option<ActiveTrack> {
     if !app.is_null() {
         LAST_USER_PANELS_APP.store(app as usize, Ordering::Release);
@@ -1538,21 +1576,26 @@ fn user_area_button(g: &Gpui, entry: &crate::plugin_api::extensions::ExtensionEn
             short_label(entry, 32)
         };
         let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
-        let danger = DANGER.load(Ordering::Relaxed);
-        let (color, hover) = if entry.meta["redGlow"].as_bool() == Some(true) && danger != 0 {
-            let (h, s, l, a) = crate::components::theme_engine::rgba_u32_to_hsl(danger);
-            let red = [h / 360.0, s, l, f32::from(a) / 255.0];
+        let [danger, theme_hover, normal] = COLORS.each_ref().map(|color| {
+            let (h, s, l, a) = crate::components::theme_engine::rgba_u32_to_hsl(color.load(Ordering::Relaxed));
+            (a != 0).then_some([h / 360.0, s, l, f32::from(a) / 255.0])
+        });
+        let (color, hover) = if let Some(red) = danger.filter(|_| entry.meta["redGlow"].as_bool() == Some(true)) {
             (red, red)
         } else if entry.meta["orangeGlow"].as_bool() == Some(true) {
             // Discord's warning color, the account row's theme pick has no orange.
             let orange = [40.0 / 360.0, 0.86, 0.57, 1.0];
             (orange, orange)
+        } else if let (Some(normal), Some(theme_hover)) = (normal, theme_hover)
+            && entry.meta["color"].is_null()
+            && entry.meta["active"] != true
+        {
+            (normal, theme_hover)
         } else {
             (color, hover)
         };
-        // Phoenix draws the native mute, deafen and settings icons 2px above the middle of their buttons.
         g.slot_icon_button_slashed(
-            arg, &tooltip, icon_path, slashed, 32.0, 20.0, 6.0, 2.0, color, hover, bg, click,
+            arg, &tooltip, icon_path, slashed, 32.0, 20.0, 6.0, 0.0, color, hover, bg, click,
         )
     } else {
         let label = &short_label(entry, 16);
@@ -1738,14 +1781,17 @@ extern "C-unwind" fn control_detour(index: usize, a: usize, b: usize, c: usize) 
     // SAFETY: set before the entry is patched.
     let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize =
         unsafe { core::mem::transmute(CONTROL_TRAMP.load(Ordering::Acquire)) };
-    let offset = DANGER_OFFSET.load(Ordering::Relaxed);
-    if offset != 0 && b != 0 {
-        // SAFETY: the account control takes the theme it colors its icons from as its third argument, and
-        // `offset` is the danger color field it reads from that theme.
-        DANGER.store(
-            unsafe { ((b + offset) as *const u32).read_unaligned() },
-            Ordering::Relaxed,
-        );
+    if let Some(offsets) = COLOR_OFFSETS.get()
+        && b != 0
+    {
+        for (color, offset) in COLORS.iter().zip(offsets) {
+            // SAFETY: the account control takes the theme it colors its icons from as its third argument, and
+            // `offset` is a color field it reads from that theme.
+            color.store(
+                unsafe { ((b + offset) as *const u32).read_unaligned() },
+                Ordering::Relaxed,
+            );
+        }
     }
     BARE_BUTTON.set(tooltips_removed());
     let control = original(index, a, b, c);
@@ -1863,6 +1909,16 @@ extern "C-unwind" fn host_detour(out: *mut Div, host: *mut Div, child: usize) ->
     // SAFETY: set before the entry is patched.
     let original: extern "C-unwind" fn(*mut Div, *mut Div, usize) -> *mut Div =
         unsafe { core::mem::transmute(USER_AREA_TRAMP.load(Ordering::Acquire)) };
+    if IN_HOST_DETOUR.replace(true) {
+        return original(out, host, child);
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_HOST_DETOUR.set(false);
+        }
+    }
+    let _guard = Guard;
     // SAFETY: the verified builder receives an initialized native host.
     let panel = std::panic::catch_unwind(|| unsafe { gpui::surface_layers::pending_user_panel(host) })
         .ok()
@@ -1979,10 +2035,10 @@ pub fn install(image: &Image) -> String {
         Site::Controls(_) => String::new(),
         Site::LastChild(..) => match install_inline(image) {
             Ok(inline) => {
-                let danger = match locate_danger(image, inline.control) {
-                    Ok(offset) => {
-                        DANGER_OFFSET.store(offset, Ordering::Relaxed);
-                        format!(", danger color at theme {offset:#x}")
+                let danger = match locate_colors(image, inline.control) {
+                    Ok(offsets) => {
+                        let _ = COLOR_OFFSETS.set(offsets);
+                        format!(", colors at theme {offsets:#x?}")
                     }
                     Err(err) => format!(", {err}"),
                 };
@@ -2118,9 +2174,11 @@ mod tests {
                     pins.address("account_child", inline.child);
                     pins.address("account_make_mut", inline.make_mut);
                     pins.address("account_push", inline.push);
-                    let danger =
-                        locate_danger(&image, inline.control).unwrap_or_else(|err| panic!("{variable}: {err}"));
+                    let [danger, hover, normal] =
+                        locate_colors(&image, inline.control).unwrap_or_else(|err| panic!("{variable}: {err}"));
                     pins.pin("danger_color_offset", Offset(danger));
+                    pins.pin("hover_color_offset", Offset(hover));
+                    pins.pin("normal_color_offset", Offset(normal));
                     let (settings, tooltip) =
                         locate_tooltips(&image, inline).unwrap_or_else(|err| panic!("{variable}: {err}"));
                     pins.address("settings_button", settings);

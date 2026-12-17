@@ -98,6 +98,8 @@ const CENTER: u8 = 4;
 const SPACE_BETWEEN: u8 = 6;
 const GROW: u64 = (0x3f80_0000 << 32) | 1;
 
+// The position, click count and modifiers of the last press captured by a click listener.
+pub static LAST_PRESS: Mutex<Option<([f32; 2], u32, u8)>> = Mutex::new(None);
 // Selects whose option list is open, by id.
 static OPEN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 static SELECT_CALLBACK: CallbackVtable = CallbackVtable::new(on_select as *const c_void);
@@ -117,6 +119,7 @@ static OWNED_LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     ..LEFT_CLICK_CALLBACK
 };
 static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event as *const c_void);
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
 static HOVER_MOVE_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_move_event as *const c_void);
 static SLIDE_DOWN_CALLBACK: CallbackVtable = CallbackVtable {
@@ -192,6 +195,31 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    if phase != 0 {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let layout = super::surface_hooks::surface_input::POINTER
+            .get()
+            .map(|sites| &sites.event);
+        #[cfg(not(windows))]
+        let layout = super::surface_native_input::INPUT.get().map(|(sites, _)| &sites.event);
+        // SAFETY: MouseDownEvent starts with its position `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+        let ([x, y], [left, top, width, height]) =
+            unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+        if let Some(layout) = layout
+            && (left..=left + width).contains(&x)
+            && (top..=top + height).contains(&y)
+        {
+            // SAFETY: the up listeners get the button, modifiers and click count where the located MouseDownEvent
+            // keeps them, the button checks below read the same byte.
+            let press = unsafe { layout.read(event.cast(), super::surface_pointer::MouseInput::Down) };
+            *LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner()) =
+                Some((press.position, press.detail, press.modifiers));
+        }
+    }
     // Only handle bubble phase (0) so we don't fire twice.
     if under_dialog(phase) {
         return;
@@ -333,6 +361,7 @@ unsafe extern "C-unwind" fn on_id_click_event(
     handler([first as u64, second as u64], app);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe extern "C-unwind" fn on_seek_click_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
@@ -788,6 +817,7 @@ impl Gpui {
         self.hover_background(row, SELECTED)
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn on_menu_hover(&self, mut row: Div, id: &'static str, hover: MenuAction) -> Div {
         self.menu_hover(&mut row, [hover as usize, id.as_ptr() as usize, id.len()]);
         row
@@ -1189,6 +1219,19 @@ impl Gpui {
         }
     }
 
+    pub(crate) fn scroll_x<R>(&self, key: &'static str, update: impl FnOnce(&mut f32) -> R) -> Option<R> {
+        let handles = SCROLL_BOXES.lock().unwrap_or_else(|error| error.into_inner());
+        let &address = handles.get(key)?;
+        // SAFETY: the map owns the scroll ref, and renders and clicks run on the GPUI thread.
+        unsafe {
+            let mut offset = ScrollOffset::new(address as *mut u8);
+            if offset.borrow() != 0 {
+                return None;
+            }
+            Some(update(offset.x_mut()))
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn menu_scroll_offset(&self, key: &'static str) -> f32 {
         self.menu_offset(key, |offset| *offset / zoom()).unwrap_or(0.0)
@@ -1358,6 +1401,7 @@ impl Gpui {
     }
 
     /// Attach a pixel-accurate seek bar click listener to `div` (passes normalized `[0.0, 1.0]` X fraction).
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn attach_seek_bar(&self, div: Div, handler: fn(f32, *mut c_void)) -> Div {
         self.attach_mouse_up(div, || [handler as usize, 0, 0], &SEEK_CLICK_CALLBACK)
     }
@@ -1691,6 +1735,7 @@ impl Gpui {
 
     /// Resolve the live `*mut u8` (`*mut gpui::Div`) inside a boxed `Drawable<Div>` `AnyElement`
     /// without wrapping or disturbing its own layout/positioning.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     unsafe fn any_div_ptr(&self, target_any: [u64; 4]) -> Option<*mut u8> {
         const HOST_DIV_SIZE: usize = size_of::<Div>();
         let raw = target_any[1] as *mut u8;
@@ -1714,6 +1759,7 @@ impl Gpui {
     /// Push `child` directly into the `children` Vec of an existing `Drawable<Div>` `AnyElement`
     /// (preserving the original `Div`'s exact native style, size, and positioning).
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn append_to_any_div(&self, target_any: [u64; 4], child: impl FnOnce() -> Div) -> bool {
         let Some(basics) = BASICS.get() else {
             return false;
@@ -1842,6 +1888,7 @@ impl Gpui {
 
     /// Record the active GPUI view `EntityId` while `UserPanels` is rendering so clicks on
     /// `MusicControls` / `GameActivityToggle` immediately re-render the bottom-left dock.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn capture_user_panels_view(window: *mut c_void) {
         if window.is_null() {
             return;
@@ -1865,10 +1912,12 @@ impl Gpui {
     }
 
     /// Mark GPUI as actively inside a render/update pass (prevents main-queue timer re-entrancy).
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn enter_render_guard() {
         super::modal::enter_gpui_busy();
     }
 
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn leave_render_guard() {
         super::modal::leave_gpui_busy();
     }
