@@ -78,8 +78,8 @@ jobs:
                   NEW: ${{ steps.fetch.outputs.new }}
                   BRANCH: ${{ steps.apply.outputs.branch }}
               run: |
-                  if gh pr list --head "$BRANCH" --json number -q '.[0].number' | grep -q .; then exit 0; fi
-                  gh pr create --head "$BRANCH" --base main \
+                  if gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --json number -q '.[0].number' | grep -q .; then exit 0; fi
+                  gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
                       --title "Sync upstream (${NEW:0:7})" \
                       --body "New upstream changes between \`${LAST:0:7}\` and \`${NEW:0:7}\`, with the R9inycord 2 rebrand applied. Merge this to publish a new release."
             - name: Report a conflict
@@ -88,5 +88,5 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
                   NEW: ${{ steps.fetch.outputs.new }}
               run: |
-                  gh issue create --title "Upstream sync needs a hand (${NEW:0:7})" \
+                  gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync needs a hand (${NEW:0:7})" \
                       --body "The latest upstream changes clash with R9inycord 2's own edits, so they couldn't be applied automatically. Ask Claude to resolve the sync for \`${NEW:0:7}\`."
