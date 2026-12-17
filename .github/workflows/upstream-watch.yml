@@ -1,6 +1,6 @@
 name: Upstream watch
 
-# Lets you know when the upstream of R9inycord 2 (regular Discord) changes.
+# Runs every day at 13:23 UTC. Lets you know when the upstream of R9inycord 2 (regular Discord) changes.
 # Opens an issue listing the new changes and which plugins they touch, then
 # adds a comment each time more arrive. Close the issue once you've read it.
 # The Phoenix upstream is already covered by the Upstream sync pull requests.
