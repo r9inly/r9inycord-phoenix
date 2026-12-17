@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::OnceLock;
 
 use iced_x86::{
@@ -8,8 +8,11 @@ use iced_x86::{
     OpKind, Register,
 };
 
+use crate::utils::arguments;
 use crate::utils::arm64::{self, Addressing, Ins};
+use crate::utils::flow::{self, Holder, Returns, Value};
 use crate::utils::image::{Image, Slots, Survivors, choose};
+use crate::utils::ops::{self, Compared, Flags, Insn, Mem, Op, Operand, Reg, Target};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
 pub static PREPARED: OnceLock<bool> = OnceLock::new();
@@ -201,87 +204,55 @@ fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<u
 
 impl Raster {
     fn resolve(image: &Image, limit: usize) -> Result<Self, String> {
-        if image.arm64 {
-            return Self::resolve_arm64(image, limit);
-        }
         // This use of the balance card's PNG constructs an embedded GPUI Img,
         // sets its width and height, then adds it directly to a Div.
-        let (args, args32) = abi(image);
+        let app = argument_after_output(image, 2)?;
         let sites = image
             .find(b"features_ui/orbs/balance_widget_card_asset.png")
             .into_iter()
             .flat_map(|literal| image.lea_refs(literal));
         choose(sites, Survivors::One, |site| {
-            let fourth = decode(image, site, 0x20)?
+            let fourth = ops::code(image, site, site + 0x20)
                 .into_iter()
-                .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-                .filter(|ins| {
-                    ins.op0_register() == args[3] && matches!(ins.op1_kind(), OpKind::Memory | OpKind::Register)
-                })
-                .find_map(|ins| match ins.mnemonic() {
-                    Mnemonic::Lea if ins.is_ip_rel_memory_operand() => Some(RasterArg::Location),
-                    Mnemonic::Mov if !ins.is_ip_rel_memory_operand() => Some(RasterArg::App),
-                    _ => None,
-                })
-                .ok_or("fourth argument not set")?;
-            let calls = direct_calls(image, site, 0x85, false)?;
-            let [construct, width, height, add] = calls[..] else {
-                return Err(format!("{} calls after the asset, not 4", calls.len()));
-            };
-            if fourth == RasterArg::App && !reads_before_call(image, construct, args[3])? {
-                return Err("constructor ignores the app".to_owned());
-            }
-            let style_box = setter_field(image, width, limit)?;
-            let secondary = setter_field(image, height, limit)?;
-            let extent = immediate(image, add, args32[2])?;
-            if secondary != style_box || style_box + 8 > extent || extent > limit {
-                return Err("unsupported image layout".to_owned());
-            }
-            Ok(Self {
-                construct,
-                add,
-                style_box,
-                fourth,
-                object_fit: raster_object_fit(image, construct, extent),
-            })
-        })
-        .named("native raster image builders")
-    }
-
-    fn resolve_arm64(image: &Image, limit: usize) -> Result<Self, String> {
-        let sites = image
-            .find(b"features_ui/orbs/balance_widget_card_asset.png")
-            .into_iter()
-            .flat_map(|literal| image.lea_refs(literal));
-        choose(sites, Survivors::One, |site| {
-            let fourth = decode_arm64(image, site, 0x20)?
-                .into_iter()
-                .take_while(|&(_, ins)| !matches!(ins, Ins::Bl(_)))
-                .find_map(|(_, ins)| match ins {
-                    Ins::Adrp { rd: 2, .. } => Some(RasterArg::Location),
-                    Ins::Load { rt: 2, simd: false, .. } | Ins::MovReg { rd: 2, .. } => Some(RasterArg::App),
-                    _ => None,
-                })
-                .ok_or("fourth argument not set")?;
-            // Stop at the first branch after the asset (`cbz` / `b`), since all 4 Img builder calls are straight-line.
-            let mut calls = Vec::new();
-            for (pc, ins) in decode_arm64(image, site, 0x85)? {
-                match ins {
-                    Ins::Bl(target) => {
-                        if let Some(real) = unwrap_arm64_call(image, pc, target) {
-                            calls.push(real);
-                        }
+                .take_while(|insn| !matches!(insn.op, Op::Call(_)))
+                .find_map(|insn| match insn.op {
+                    Op::Address { dst, .. } | Op::Page { dst, .. } if dst == app => Some(RasterArg::Location),
+                    Op::Load {
+                        dst,
+                        mem: Mem { base: Some(_), .. },
+                        ..
                     }
-                    Ins::B(_) | Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. } | Ins::Ret => break,
+                    | Op::Move { dst, .. }
+                        if dst == app =>
+                    {
+                        Some(RasterArg::App)
+                    }
+                    _ => None,
+                })
+                .ok_or("fourth argument not set")?;
+            // All 4 Img builder calls are straight-line, so stop at the first branch after the asset.
+            let mut calls = Vec::new();
+            for insn in ops::code(image, site, site + 0x85) {
+                match insn.op {
+                    Op::Call(_) => calls.extend(callee(image, &insn)),
+                    Op::Jump(_) | Op::Branch(_) | Op::Return => break,
                     _ => {}
                 }
             }
             let [construct, width, height, add] = calls[..] else {
                 return Err(format!("{} calls after the asset, not 4", calls.len()));
             };
+            if fourth == RasterArg::App
+                && !ops::code(image, construct, construct + 0x60)
+                    .iter()
+                    .take_while(|insn| !matches!(insn.op, Op::Call(_)))
+                    .any(|insn| insn.reads & app.bit() != 0)
+            {
+                return Err("constructor ignores the app".to_owned());
+            }
             let style_box = setter_field(image, width, limit)?;
             let secondary = setter_field(image, height, limit)?;
-            let extent = immediate_arm64(image, add, 2)?;
+            let extent = immediate(image, add, 2)?;
             if secondary != style_box || style_box + 8 > extent || extent > limit {
                 return Err("unsupported image layout".to_owned());
             }
@@ -295,13 +266,6 @@ impl Raster {
         })
         .named("native raster image builders")
     }
-}
-
-fn reads_before_call(image: &Image, function: usize, register: Register) -> Result<bool, String> {
-    Ok(decode(image, function, 0x60)?
-        .into_iter()
-        .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-        .any(|ins| ins.op_count() > 1 && ins.op1_kind() == OpKind::Register && ins.op1_register() == register))
 }
 
 #[derive(PartialEq)]
@@ -318,63 +282,30 @@ impl SvgBuilders {
             .find(b"features_ui/platform-spotify.svg")
             .into_iter()
             .flat_map(|address| image.lea_refs(address));
-        choose(sites, Survivors::Agree, |site| {
-            if image.arm64 {
-                Self::resolve_arm64(image, limit, site)
-            } else {
-                Self::resolve_x64(image, limit, site)
+        choose(sites, Survivors::Agree, |spotify| {
+            let new = (4..=6)
+                .find_map(|len| match ops::code(image, spotify - len, spotify)[..] {
+                    [insn] if insn.len == len => callee(image, &insn),
+                    _ => None,
+                })
+                .ok_or("SVG constructor missing")?;
+            let calls = direct_calls(image, spotify, 0x100, true)?;
+            let [path, _, size, .., into_any] = calls.as_slice() else {
+                return Err("SVG builders missing".to_owned());
+            };
+            let style_box = setter_field(image, *size, limit)?;
+            let size = immediate(image, *into_any, 2)?;
+            if style_box + 8 > size || size > limit {
+                return Err("SVG builders use an unsupported layout".to_owned());
             }
+            Ok(Self {
+                new,
+                path: *path,
+                into_any: *into_any,
+                style_box,
+            })
         })
         .named("SVG builders")
-    }
-
-    fn resolve_arm64(image: &Image, limit: usize, spotify: usize) -> Result<Self, String> {
-        let prev = decode_arm64(image, spotify - 4, 4)?;
-        let new = match prev.as_slice() {
-            [(_, Ins::Bl(target))] => unwrap_arm64_call(image, spotify - 4, *target),
-            _ => None,
-        }
-        .ok_or("SVG constructor missing")?;
-        let calls = direct_calls(image, spotify, 0x100, true)?;
-        let [path, _, size, .., into_any] = calls.as_slice() else {
-            return Err("SVG builders missing".to_owned());
-        };
-        let style_box = setter_field(image, *size, limit)?;
-        let size = immediate_arm64(image, *into_any, 2)?;
-        if style_box + 8 > size || size > limit {
-            return Err("SVG builders use an unsupported layout".to_owned());
-        }
-        Ok(Self {
-            new,
-            path: *path,
-            into_any: *into_any,
-            style_box,
-        })
-    }
-
-    fn resolve_x64(image: &Image, limit: usize, spotify: usize) -> Result<Self, String> {
-        let (_, args32) = abi(image);
-        let new = (5..=6)
-            .find_map(|len| {
-                let call = decode(image, spotify - len, len).ok()?.decode();
-                (call.len() == len).then(|| call_target(image, &call)).flatten()
-            })
-            .ok_or("SVG constructor missing")?;
-        let calls = direct_calls(image, spotify, 0x100, true)?;
-        let [path, _, size, .., into_any] = calls.as_slice() else {
-            return Err("SVG builders missing".to_owned());
-        };
-        let style_box = setter_field(image, *size, limit)?;
-        let size = immediate(image, *into_any, args32[2])?;
-        if style_box + 8 > size || size > limit {
-            return Err("SVG builders use an unsupported layout".to_owned());
-        }
-        Ok(Self {
-            new,
-            path: *path,
-            into_any: *into_any,
-            style_box,
-        })
     }
 }
 
@@ -412,194 +343,28 @@ pub struct Layout {
 
 impl Layout {
     fn fields(image: &Image, formatter: usize) -> Result<HashMap<&[u8], usize>, String> {
-        if image.arm64 {
-            return Self::fields_arm64(image, formatter);
-        }
-        let (args, args32) = abi(image);
-        let code = image.read(formatter, 0xe00).ok_or("style formatter outside image")?;
-        let mut fields = HashMap::new();
-        let (mut blocks, mut seen, mut this) = (vec![formatter], HashSet::new(), None);
-        while let Some(start) = blocks.pop() {
-            if !seen.insert(start) {
-                continue;
-            }
-            let (mut name, mut length, mut offset, mut pushed) = (None, None, None, None);
-            for ins in Decoder::with_ip(64, &code[start - formatter..], start as u64, DecoderOptions::NONE) {
-                match (ins.mnemonic(), ins.op0_kind(), ins.op1_kind()) {
-                    (Mnemonic::Lea, OpKind::Register, OpKind::Memory)
-                        if ins.op0_register() == args[1] && ins.is_ip_rel_memory_operand() =>
-                    {
-                        name = Some(ins.ip_rel_memory_address() as usize);
-                    }
-                    (Mnemonic::Lea, OpKind::Register, OpKind::Memory)
-                        if ins.op0_register() == args[3]
-                            && !matches!(ins.memory_base(), Register::RSP | Register::RIP) =>
-                    {
-                        this = Some(ins.memory_base());
-                        offset = Some(ins.memory_displacement64() as usize);
-                    }
-                    (Mnemonic::Mov, OpKind::Register, OpKind::Register)
-                        if ins.op0_register() == args[3] && Some(ins.op1_register()) == this =>
-                    {
-                        offset = Some(0);
-                    }
-                    (Mnemonic::Mov, OpKind::Register, OpKind::Immediate32) if ins.op0_register() == args32[2] => {
-                        length = Some(ins.immediate32() as usize);
-                    }
-                    (Mnemonic::Push, OpKind::Immediate8to64, _) => pushed = Some(ins.immediate8to64() as usize),
-                    (Mnemonic::Pop, OpKind::Register, _) if ins.op0_register() == args[2] => length = pushed,
-                    (Mnemonic::Call, _, _) => {
-                        if let (Some(name), Some(length), Some(offset)) = (name.take(), length.take(), offset.take())
-                            && let Some(field) = image.read(name, length)
-                        {
-                            fields.insert(field, offset);
-                        }
-                    }
-                    (Mnemonic::Ret | Mnemonic::Int3 | Mnemonic::Ud2, _, _) => break,
-                    (mnemonic, OpKind::NearBranch64, _) => {
-                        let target = ins.near_branch_target() as usize;
-                        if (formatter..formatter + code.len()).contains(&target) {
-                            blocks.push(target);
-                        }
-                        if mnemonic == Mnemonic::Jmp {
-                            break;
-                        }
-                    }
-                    (Mnemonic::Jmp, _, _) => break,
-                    _ => {}
-                }
-            }
-        }
-        Ok(fields)
-    }
-
-    fn fields_arm64(image: &Image, formatter: usize) -> Result<HashMap<&[u8], usize>, String> {
-        let end = image
+        let (start, end) = image
             .function_bounds(formatter)
-            .map(|(_, end)| end)
-            .unwrap_or(formatter + 0xe00);
-        let len = end.saturating_sub(formatter).min(0x1800);
-        let code = image.read(formatter, len).ok_or("style formatter outside image")?;
+            .ok_or("style formatter bounds missing")?;
         let mut fields = HashMap::new();
-        // Check just before `formatter` for `mov xReg, x0` saving `self`.
-        let mut this: Option<u8> = None;
-        if let Ok(pre) = decode_arm64(image, formatter.saturating_sub(0x18), 0x18) {
-            for &(_, ins) in pre.iter().rev() {
-                if let Ins::MovReg { rd, rm: 0 } = ins
-                    && rd < 29
-                {
-                    this = Some(rd);
-                    break;
+        flow::walk::<()>(image, start, end, |insn, state| {
+            if insn.at > formatter
+                && let Op::Call(_) = insn.op
+                && let (Value::Address(name), Value::Constant(length)) = (state.argument(1), state.argument(2))
+                && let Some(offset) = match state.argument(3) {
+                    Value::Argument(0) => Some(0),
+                    Value::Offset {
+                        from: Holder::Argument(0),
+                        offset,
+                    } => usize::try_from(offset).ok(),
+                    _ => None,
                 }
+                && let Some(field) = image.read(name, length as usize)
+            {
+                fields.insert(field, offset);
             }
-        }
-        let mut init_derived = HashMap::new();
-        if let Some(t) = this {
-            init_derived.insert(t, 0usize);
-        }
-        let (mut blocks, mut seen) = (vec![(formatter, init_derived)], HashSet::new());
-        while let Some((start, mut derived)) = blocks.pop() {
-            if !seen.insert(start) {
-                continue;
-            }
-            let mut pages = [None::<usize>; 32];
-            let (mut name, mut length) = (None, None);
-            let mut pc = start;
-            while pc + 4 <= formatter + code.len() {
-                let off = pc - formatter;
-                let word = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
-                let ins = arm64::decode(word, pc);
-                match ins {
-                    Ins::Adrp { rd, page } => {
-                        pages[usize::from(rd)] = Some(page);
-                        derived.remove(&rd);
-                    }
-                    Ins::Add {
-                        rd,
-                        rn,
-                        imm,
-                        flags: false,
-                    } if imm >= 0 => {
-                        if let Some(page) = pages[usize::from(rn)] {
-                            let target = page.wrapping_add(imm as usize);
-                            if rd == 1 {
-                                name = Some(target);
-                            }
-                            pages[usize::from(rd)] = None;
-                            derived.remove(&rd);
-                        } else if rd < 29 {
-                            if let Some(&base_off) = derived.get(&rn) {
-                                derived.insert(rd, base_off + imm as usize);
-                            } else if rd == 3 && rn < 29 && this.is_none() {
-                                this = Some(rn);
-                                derived.insert(rn, 0);
-                                derived.insert(3, imm as usize);
-                            } else {
-                                derived.remove(&rd);
-                            }
-                            pages[usize::from(rd)] = None;
-                        }
-                    }
-                    Ins::MovReg { rd, rm } => {
-                        pages[usize::from(rd)] = pages[usize::from(rm)];
-                        if let Some(&base_off) = derived.get(&rm) {
-                            derived.insert(rd, base_off);
-                        } else {
-                            derived.remove(&rd);
-                        }
-                    }
-                    Ins::Load {
-                        rt,
-                        rn,
-                        offset: ld_off,
-                        mode,
-                        simd,
-                        ..
-                    } => {
-                        if !simd && rt < 31 {
-                            derived.remove(&rt);
-                            pages[usize::from(rt)] = None;
-                        }
-                        if matches!(mode, Addressing::PreIndex | Addressing::PostIndex)
-                            && let Some(&base_off) = derived.get(&rn)
-                        {
-                            if let Some(next) = base_off.checked_add_signed(ld_off as isize) {
-                                derived.insert(rn, next);
-                            } else {
-                                derived.remove(&rn);
-                            }
-                        }
-                    }
-                    Ins::Mov { rd: 2, imm } => {
-                        length = Some(imm as usize);
-                        derived.remove(&2);
-                    }
-                    Ins::Bl(_) => {
-                        if let (Some(n), Some(l), Some(o)) = (name.take(), length.take(), derived.get(&3).copied())
-                            && let Some(field) = image.read(n, l)
-                        {
-                            fields.insert(field, o);
-                        }
-                        pages = [None; 32];
-                        derived.retain(|&r, _| r >= 19);
-                    }
-                    Ins::Ret | Ins::Brk | Ins::Udf | Ins::Br(_) => break,
-                    Ins::B(target) => {
-                        if (formatter..formatter + code.len()).contains(&target) {
-                            blocks.push((target, derived));
-                        }
-                        break;
-                    }
-                    Ins::BCond { target, .. } | Ins::Cbz { target, .. } | Ins::Tbz { target, .. }
-                        if (formatter..formatter + code.len()).contains(&target) =>
-                    {
-                        blocks.push((target, derived.clone()));
-                    }
-                    _ => {}
-                }
-                pc += 4;
-            }
-        }
+            ControlFlow::Continue(())
+        });
         Ok(fields)
     }
 
@@ -717,6 +482,26 @@ fn is_outlined_epilogue(image: &Image, target: usize) -> bool {
         }
     }
     false
+}
+
+pub(super) fn callee(image: &Image, insn: &Insn) -> Option<usize> {
+    match insn.op {
+        Op::Call(Target::Direct(target)) if image.arm64 => unwrap_arm64_call(image, insn.at, target),
+        Op::Call(Target::Direct(target)) => Some(target),
+        Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+        _ => None,
+    }
+}
+
+fn argument_after_output(image: &Image, n: usize) -> Result<Reg, String> {
+    let abi = arguments::abi(image).map_err(|_| "GPUI ABI unknown")?;
+    let output = flow::output_register(abi);
+    flow::argument_registers(abi)
+        .iter()
+        .copied()
+        .filter(|&reg| reg != output)
+        .nth(n)
+        .ok_or_else(|| format!("GPUI argument {n} is not in a register"))
 }
 
 // Unwraps LLVM AArch64 machine-outlined call wrappers and filters out pure register/stack-setup
@@ -1017,14 +802,6 @@ impl FieldRefusal {
 }
 
 const SETTER_WINDOW: usize = 0x150;
-const ARM64_LOAD_STORE_MASK: u32 = 0x0A00_0000;
-const ARM64_LOAD_STORE: u32 = 0x0800_0000;
-const ARM64_RN_SHIFT: u32 = 5;
-const ARM64_RM_SHIFT: u32 = 16;
-const ARM64_REGISTER: u8 = 31;
-const ARM64_WIDE: u32 = 1 << 31;
-const ARM64_HINT_MASK: u32 = 0xFFFF_E000;
-const ARM64_HINT: u32 = 0xD503_2000;
 const POINTER: usize = size_of::<usize>();
 
 fn setter_self(image: &Image) -> Base {
@@ -1047,12 +824,14 @@ pub fn field_load(
     size: usize,
     fields: Range<usize>,
 ) -> Result<usize, FieldRefusal> {
-    let reads = if image.arm64 {
-        field_reads_arm64(image, start, len, base.arm64)
+    let base = if image.arm64 {
+        Some(Reg(base.arm64))
     } else {
-        field_reads_x86(image, start, len, base.x86)
-    }
-    .ok_or(FieldRefusal::OutsideImage { start })?;
+        ops::x86_reg(base.x86)
+    };
+    let reads = base
+        .and_then(|base| field_reads(image, start, len, base))
+        .ok_or(FieldRefusal::OutsideImage { start })?;
     if let Some(&FieldRead::Escape { at }) = reads.last() {
         return Err(FieldRefusal::Escape { at });
     }
@@ -1083,336 +862,125 @@ pub fn field_load(
     Ok(offset)
 }
 
-fn field_reads_x86(image: &Image, start: usize, len: usize, base: Register) -> Option<Vec<FieldRead>> {
-    let code = image.read(start, len)?;
-    let mut info = InstructionInfoFactory::new();
-    let mut copies = vec![base];
+fn field_reads(image: &Image, start: usize, len: usize, base: Reg) -> Option<Vec<FieldRead>> {
+    image.read(start, len)?;
+    let mut copies = base.bit();
     let mut reads = Vec::new();
-    for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
-        if ins.flow_control() != FlowControl::Next {
-            break;
-        }
-        let at = ins.ip() as usize;
-        let through = |register: Register| register != Register::None && copies.contains(&register);
-        let facts = info.info(&ins);
-        let copied = (ins.code() == Code::Mov_r64_rm64 || ins.code() == Code::Mov_rm64_r64)
-            && ins.op0_kind() == OpKind::Register
-            && ins.op1_kind() == OpKind::Register
-            && through(ins.op1_register());
-        let tracked_reads = facts
-            .used_registers()
-            .iter()
-            .filter(|used| reading(used.access()) && through(used.register().full_register()))
-            .count();
-        let base_uses = facts
-            .used_memory()
-            .iter()
-            .filter(|memory| through(memory.base()))
-            .count();
-        if tracked_reads > base_uses + usize::from(copied) {
-            reads.push(FieldRead::Escape { at });
-            break;
-        }
-        let reads_base = facts
-            .used_memory()
-            .iter()
-            .any(|memory| through(memory.base()) && reading(memory.access()));
-        if reads_base {
-            let plain = matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx)
-                && ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Memory
-                && through(ins.memory_base())
-                && ins.memory_index() == Register::None;
-            reads.push(if plain {
-                FieldRead::Load {
-                    at,
-                    offset: ins.memory_displacement64() as usize,
-                    size: ins.memory_size().size(),
-                }
-            } else {
-                FieldRead::Other { at }
-            });
-        }
-        let written: Vec<Register> = facts
-            .used_registers()
-            .iter()
-            .filter(|used| {
-                matches!(
-                    used.access(),
-                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-                )
-            })
-            .map(|used| used.register().full_register())
-            .collect();
-        copies.retain(|copy| !written.contains(copy));
-        if copied {
-            copies.push(ins.op0_register());
-        }
-        if copies.is_empty() {
-            break;
-        }
-    }
-    Some(reads)
-}
-
-fn field_reads_arm64(image: &Image, start: usize, len: usize, base: u8) -> Option<Vec<FieldRead>> {
-    let code = image.read(start, len)?;
-    let mut copies = vec![base];
-    let mut reads = Vec::new();
-    for (i, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
-        let (at, word) = (start + i * 4, u32::from_le_bytes(*bytes));
-        let ins = arm64::decode(word, at);
-        let read = match ins {
-            Ins::Bl(_)
-            | Ins::B(_)
-            | Ins::Br(_)
-            | Ins::Blr(_)
-            | Ins::BCond { .. }
-            | Ins::Cbz { .. }
-            | Ins::Tbz { .. }
-            | Ins::Ret
-            | Ins::Brk
-            | Ins::Udf => break,
-            Ins::Load {
-                rn,
-                offset,
+    for insn in ops::code(image, start, start + len) {
+        let at = insn.at;
+        let tracked = |reg: Reg| copies & reg.bit() != 0;
+        let through = insn
+            .mem
+            .filter(|_| !matches!(insn.op, Op::Add { .. } | Op::Index { .. }))
+            .and_then(|mem| mem.base)
+            .filter(|&base| tracked(base));
+        let read = match insn.op {
+            Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Return | Op::Trap => break,
+            Op::Load {
+                dst,
+                pair: None,
+                mem:
+                    Mem {
+                        base: Some(base),
+                        offset,
+                        mode: Addressing::Offset,
+                    },
                 size,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            } if copies.contains(&rn) && offset >= 0 => Some(FieldRead::Load {
+            } if tracked(base) && dst.0 < 32 && offset >= 0 => Some(FieldRead::Load {
                 at,
                 offset: offset as usize,
                 size: usize::from(size),
             }),
-            _ if arm64_escapes(word, ins, &copies) => {
+            Op::Move { src, .. } if tracked(src) => None,
+            Op::Store { src, pair, .. }
+                if matches!(src, Operand::Reg(src) if tracked(src)) || pair.is_some_and(tracked) =>
+            {
                 reads.push(FieldRead::Escape { at });
                 break;
             }
-            Ins::Load { rn, .. } | Ins::LoadPair { rn, .. } | Ins::LoadIndexed { rn, .. } if copies.contains(&rn) => {
+            Op::Store { .. } => None,
+            Op::LoadIndexed { base, index, .. } if !tracked(index) && base.is_some_and(tracked) => {
                 Some(FieldRead::Other { at })
             }
-            Ins::Other
-                if word & ARM64_LOAD_STORE_MASK == ARM64_LOAD_STORE
-                    && copies.contains(&((word >> ARM64_RN_SHIFT) as u8 & ARM64_REGISTER)) =>
-            {
-                Some(FieldRead::Other { at })
+            _ if insn.reads & copies & !through.map_or(0, Reg::bit) != 0 => {
+                reads.push(FieldRead::Escape { at });
+                break;
             }
-            _ => None,
+            _ => through.map(|_| FieldRead::Other { at }),
         };
         reads.extend(read);
-        let copied = arm64_copies(word, ins, &copies);
-        copies.retain(|&copy| !arm64::writes_gpr(word, copy));
-        if let (true, Ins::MovReg { rd, .. }) = (copied, ins) {
-            copies.push(rd);
-        }
-        if copies.is_empty() {
+        let copied = match insn.op {
+            Op::Move { dst, src } if tracked(src) => dst.bit(),
+            _ => 0,
+        };
+        copies = copies & !insn.writes | copied;
+        if copies == 0 {
             break;
         }
     }
     Some(reads)
 }
 
-fn reading(access: OpAccess) -> bool {
-    matches!(
-        access,
-        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-    )
-}
-
-fn arm64_copies(word: u32, ins: Ins, copies: &[u8]) -> bool {
-    matches!(ins, Ins::MovReg { rd, rm } if rd < ARM64_REGISTER && word & ARM64_WIDE != 0 && copies.contains(&rm))
-}
-
-fn arm64_escapes(word: u32, ins: Ins, copies: &[u8]) -> bool {
-    let tracked = |register: u8| copies.contains(&register);
-    match ins {
-        Ins::MovReg { rm, .. } => tracked(rm) && !arm64_copies(word, ins, copies),
-        Ins::Add { rn, .. } | Ins::And { rn, .. } => tracked(rn),
-        Ins::Movk { rd, .. } => tracked(rd),
-        Ins::AddReg { rn, rm, .. }
-        | Ins::Csel { rn, rm, .. }
-        | Ins::Csinc { rn, rm, .. }
-        | Ins::Csneg { rn, rm, .. } => tracked(rn) || tracked(rm),
-        Ins::LoadIndexed { rm, .. } => tracked(rm),
-        Ins::StoreIndexed { rt, rm, simd, .. } => (!simd && tracked(rt)) || tracked(rm),
-        Ins::Store { rt, simd, .. } => !simd && tracked(rt),
-        Ins::StorePair { rt, rt2, simd, .. } => !simd && (tracked(rt) || tracked(rt2)),
-        Ins::Other if word & ARM64_HINT_MASK == ARM64_HINT => false,
-        Ins::Other if word & ARM64_LOAD_STORE_MASK == ARM64_LOAD_STORE => {
-            tracked(word as u8 & ARM64_REGISTER) || tracked((word >> ARM64_RM_SHIFT) as u8 & ARM64_REGISTER)
-        }
-        Ins::Other => {
-            tracked((word >> ARM64_RN_SHIFT) as u8 & ARM64_REGISTER)
-                || tracked((word >> ARM64_RM_SHIFT) as u8 & ARM64_REGISTER)
-        }
-        Ins::Adrp { .. }
-        | Ins::Adr { .. }
-        | Ins::Load { .. }
-        | Ins::LoadPair { .. }
-        | Ins::Mov { .. }
-        | Ins::MoviBytes { .. }
-        | Ins::Bl(_)
-        | Ins::B(_)
-        | Ins::Br(_)
-        | Ins::Blr(_)
-        | Ins::BCond { .. }
-        | Ins::Cbz { .. }
-        | Ins::Tbz { .. }
-        | Ins::Ret
-        | Ins::Brk
-        | Ins::Udf
-        | Ins::Nop => false,
-    }
-}
-
-fn immediate(image: &Image, func: usize, register: Register) -> Result<usize, String> {
-    decode(image, func, 0x150)?
+fn immediate(image: &Image, func: usize, argument: usize) -> Result<usize, String> {
+    let abi = arguments::abi(image).map_err(|_| "GPUI setter ABI unknown")?;
+    let register = flow::argument_registers(abi)[argument];
+    image.read(func, 0x150).ok_or("GPUI code outside image")?;
+    ops::code(image, func, func + 0x150)
         .into_iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == register && ins.op1_kind() == OpKind::Immediate32
-        })
-        .map(|ins| ins.immediate32() as usize)
-        .ok_or_else(|| "GPUI setter size missing".to_owned())
-}
-
-fn immediate_arm64(image: &Image, func: usize, reg: u8) -> Result<usize, String> {
-    decode_arm64(image, func, 0x150)?
-        .into_iter()
-        .find_map(|(_, ins)| match ins {
-            Ins::Mov { rd, imm } if rd == reg => Some(imm as usize),
+        .find_map(|insn| match insn.op {
+            Op::Immediate { dst, value } if dst == register && value != 0 => Some(value as usize),
             _ => None,
         })
         .ok_or_else(|| "GPUI setter size missing".to_owned())
 }
 
 pub(super) fn callback_layout(image: &Image, setter: usize) -> Result<(usize, usize), String> {
-    if image.arm64 {
-        return callback_layout_arm64(image, setter);
-    }
     // The two stores after the allocator put the Rc data and vtable in the
-    // widget. They are followed by the widget's size for the return copy.
-    let (_, args32) = abi(image);
-    let code: Vec<Instruction> = decode(image, setter, 0x150)?.into_iter().collect();
-    let (data, vtable, size) = code
-        .windows(4)
-        .find_map(|window| {
-            let [data, lea, vtable, size] = window else { return None };
-            (data.mnemonic() == Mnemonic::Mov
-                && data.op0_kind() == OpKind::Memory
-                && data.op1_kind() == OpKind::Register
-                && lea.mnemonic() == Mnemonic::Lea
-                && lea.is_ip_rel_memory_operand()
-                && vtable.mnemonic() == Mnemonic::Mov
-                && vtable.op0_kind() == OpKind::Memory
-                && vtable.memory_base() == data.memory_base()
-                && vtable.op1_kind() == OpKind::Register
-                && vtable.op1_register() == lea.op0_register()
-                && size.mnemonic() == Mnemonic::Mov
-                && [Register::ECX, args32[2]].contains(&size.op0_register())
-                && size.op1_kind() == OpKind::Immediate32)
-                .then(|| {
-                    (
-                        data.memory_displacement64() as usize,
-                        vtable.memory_displacement64() as usize,
-                        size.immediate32() as usize,
-                    )
-                })
-        })
-        .ok_or("GPUI callback setter stores missing")?;
-    if data.checked_add(8) != Some(vtable) || vtable + 8 > size {
-        return Err("GPUI callback widget layout changed".to_owned());
-    }
-    Ok((data, size))
-}
-
-fn callback_layout_arm64(image: &Image, setter: usize) -> Result<(usize, usize), String> {
-    let code = decode_arm64(image, setter, 0x150)?;
-    for i in 0..code.len() {
-        let (
-            _,
-            Ins::Store {
-                rn: base,
-                offset: data,
-                size: 8,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            },
-        ) = code[i]
-        else {
-            continue;
-        };
-        if base >= 29 || data <= 0 {
-            continue;
-        }
-        // Look for `adrp vreg; add vreg, vreg, #imm` right after the data store.
-        let mut vreg = None;
-        let mut after_vtable = 0;
-        for j in (i + 1)..code.len().min(i + 5) {
-            if let (_, Ins::Adrp { rd, .. }) = code[j]
-                && let Some(&(
-                    _,
-                    Ins::Add {
-                        rd: rd2,
-                        rn,
-                        flags: false,
-                        ..
+    // widget. The widget is then copied out by its size.
+    let (mut data, mut vtable) = (None, None);
+    flow::walk_outlined(image, Returns::InRegister, setter, setter + 0x150, |insn, state| {
+        let size = match insn.op {
+            Op::Store {
+                src: Operand::Reg(src),
+                pair: None,
+                mem:
+                    Mem {
+                        base: Some(base),
+                        offset,
+                        mode: Addressing::Offset,
                     },
-                )) = code.get(j + 1)
-                && rn == rd
-            {
-                vreg = Some(rd2);
-                after_vtable = j + 2;
-                break;
-            }
-        }
-        let Some(vreg) = vreg else { continue };
-        // Either inline `str vreg, [base, #vtable]` + `mov w2, #size`, or an outlined helper call.
-        let mut vtable = None;
-        let mut size = None;
-        for &(_, ins) in code.iter().skip(after_vtable).take(6) {
-            match ins {
-                Ins::Store {
-                    rt,
-                    rn,
-                    offset,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                } if rt == vreg && rn == base && offset > 0 => vtable = Some(offset as usize),
-                Ins::Mov { rd: 2, imm } => size = Some(imm as usize),
-                Ins::Bl(helper) => {
-                    if let Ok(body) = decode_arm64(image, helper, 40) {
-                        for &(_, hins) in &body {
-                            match hins {
-                                Ins::Store {
-                                    rt,
-                                    rn,
-                                    offset,
-                                    size: 8,
-                                    mode: Addressing::Offset,
-                                    simd: false,
-                                } if rt == vreg && rn == base && offset > 0 => vtable = Some(offset as usize),
-                                Ins::Mov { rd: 2, imm } => size = Some(imm as usize),
-                                Ins::Ret | Ins::B(_) => break,
-                                _ => {}
-                            }
-                        }
+                size: 8,
+            } if offset > 0 => {
+                match state.value(src) {
+                    Value::Address(_) => {
+                        vtable = data
+                            .filter(|&data| data == (base, offset - 8))
+                            .map(|(_, data)| (data, offset));
                     }
+                    _ => data = Some((base, offset)),
                 }
-                Ins::Ret | Ins::B(_) => break,
-                _ => {}
+                None
             }
-            if let (Some(v), Some(s)) = (vtable, size) {
-                let d = data as usize;
-                if d.checked_add(8) == Some(v) && v + 8 <= s {
-                    return Ok((d, s));
-                }
-            }
+            Op::Copy { count, size, .. } => match state.value(count) {
+                Value::Constant(count) => count.checked_mul(u64::from(size)),
+                _ => None,
+            },
+            Op::Call(_) | Op::Jump(Target::Direct(_)) => match state.argument(2) {
+                Value::Constant(size) => Some(size),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (Some(size), Some((data, stored))) = (size, vtable) else {
+            return ControlFlow::Continue(());
+        };
+        if (stored as u64).checked_add(8).is_some_and(|end| end <= size) {
+            return ControlFlow::Break((data as usize, size as usize));
         }
-    }
-    Err("GPUI callback setter stores missing".to_owned())
+        vtable = None;
+        ControlFlow::Continue(())
+    })
+    .ok_or_else(|| "GPUI callback setter stores missing".to_owned())
 }
 
 pub fn install(image: &Image) -> Result<(), String> {
@@ -1688,28 +1256,46 @@ pub struct Sidebar {
     pub icons: Vec<u16>,
 }
 
-fn page_read(image: &Image, function: usize, arg: Register) -> Option<usize> {
-    let mut copies = vec![arg];
-    decode(image, function, 0x200).ok()?.into_iter().find_map(|ins| {
-        if ins.op0_kind() == OpKind::Register {
-            copies.retain(|&copy| copy != ins.op0_register());
-            if ins.mnemonic() == Mnemonic::Mov
-                && ins.op1_kind() == OpKind::Register
-                && copies.contains(&ins.op1_register())
+fn page_read(image: &Image, function: usize, arg: Reg) -> Option<usize> {
+    let mut copies = arg.bit();
+    flow::walk_outlined(image, Returns::InRegister, function, function + 0x200, |insn, _| {
+        let mem = match insn.op {
+            Op::Load {
+                dst,
+                pair: None,
+                mem,
+                size: 1,
+            } if dst.0 < 32 => Some(mem),
+            Op::Compare {
+                lhs: Operand::Mem(mem), ..
+            } if matches!(
+                insn.flags,
+                Flags::Compared(Compared {
+                    and: false,
+                    size: 1,
+                    ..
+                })
+            ) =>
             {
-                copies.push(ins.op0_register());
+                Some(mem)
             }
-        }
-        let reads = match ins.mnemonic() {
-            Mnemonic::Mov => ins.op1_kind() == OpKind::Memory,
-            Mnemonic::Cmp => ins.op0_kind() == OpKind::Memory,
-            _ => false,
+            _ => None,
         };
-        (reads
-            && ins.memory_size() == MemorySize::UInt8
-            && ins.memory_index() == Register::None
-            && copies.contains(&ins.memory_base()))
-        .then(|| ins.memory_displacement64() as usize)
+        if let Some(Mem {
+            base: Some(base),
+            offset: offset @ 0..,
+            mode: Addressing::Offset,
+        }) = mem
+            && copies & base.bit() != 0
+        {
+            return ControlFlow::Break(offset as usize);
+        }
+        let copied = match insn.op {
+            Op::Move { dst, src } if copies & src.bit() != 0 => dst.bit(),
+            _ => 0,
+        };
+        copies = copies & !insn.writes | copied;
+        ControlFlow::Continue(())
     })
 }
 
@@ -1892,9 +1478,7 @@ pub(super) fn section_renderer(image: &Image) -> Result<usize, String> {
 
 pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
     let render = section_renderer(image)?;
-    if image.arm64 {
-        return sidebar_arm64(image, render, icons);
-    }
+    let cpu = arguments::abi(image).map_err(|_| "settings section ABI unknown")?;
     let (args, _) = abi(image);
     let bytes = if args[0] == Register::RDI {
         [Register::DIL, Register::SIL]
@@ -1902,8 +1486,9 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
         [Register::CL, Register::DL]
     };
 
-    let (page_at, view) = match page_read(image, render, args[1]) {
+    let (page_at, view) = match page_read(image, render, argument_after_output(image, 0)?) {
         Some(page_at) => (page_at, SectionView::Argument),
+        None if image.arm64 => return Err("settings active page field missing".to_owned()),
         None => {
             let mut captures = vec![args[2]];
             let mut loads = HashMap::new();
@@ -1957,7 +1542,7 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
             let (window, cx) = call.ok_or("settings section window and context missing")?;
             let (page_at, view) = views
                 .into_iter()
-                .find_map(|(reg, after, at)| Some((page_read(image, after, reg)?, at)))
+                .find_map(|(reg, after, at)| Some((page_read(image, after, ops::x86_reg(reg)?)?, at)))
                 .ok_or("settings active page field missing")?;
             if (view, window, cx) != (0, 0x18, 0x20) {
                 return Err(format!(
@@ -1969,34 +1554,83 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
     };
 
     // The settings view stores a new page byte, then calls the nav bridge.
-    let stores = image
-        .find_code(&(page_at as u32).to_le_bytes())
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|hit| [(hit, hit.wrapping_sub(2)), (hit, hit.wrapping_sub(3))]);
-    let nav = choose(stores, Survivors::Agree, |(hit, store)| {
-        let mut code = decode(image, store, 0x30)?;
-        let ins = code.decode();
-        if ins.mnemonic() != Mnemonic::Mov
-            || ins.op0_kind() != OpKind::Memory
-            || ins.memory_size() != MemorySize::UInt8
-            || matches!(ins.memory_base(), Register::RBP | Register::RSP)
-            || ins.memory_displacement64() as usize != page_at
-            || ins.next_ip() as usize != hit + 4
-        {
+    let stores: Vec<(usize, usize)> = if image.arm64 {
+        let code = image.code().ok_or("executable code range missing")?;
+        let words = code.read(code.base, code.size).ok_or("code outside image")?;
+        words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, word)| (code.base + i * 4, u32::from_le_bytes(*word)))
+            .filter(|&(pc, word)| {
+                matches!(
+                    arm64::decode(word, pc),
+                    Ins::Store {
+                        offset,
+                        size: 1,
+                        mode: Addressing::Offset,
+                        simd: false,
+                        ..
+                    } if offset as usize == page_at
+                )
+            })
+            .map(|(pc, _)| (pc, pc + 4))
+            .collect()
+    } else {
+        let page_hits = if cfg!(windows) {
+            image.byte_store_offsets(page_at)
+        } else {
+            image.find_code(&(page_at as u32).to_le_bytes())
+        };
+        page_hits
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|hit| [(hit.wrapping_sub(2), hit + 4), (hit.wrapping_sub(3), hit + 4)])
+            .collect()
+    };
+    let nav = choose(stores, Survivors::Agree, |(store, next)| {
+        let code = ops::code(image, store, store + 0x30);
+        let stored = code.first().is_some_and(|insn| {
+            insn.next() == next
+                && matches!(
+                    insn.op,
+                    Op::Store {
+                        pair: None,
+                        mem: Mem {
+                            base: Some(base),
+                            offset,
+                            mode: Addressing::Offset,
+                        },
+                        size: 1,
+                        ..
+                    } if base != Reg::SP && base != flow::frame_register(cpu) && offset as usize == page_at
+                )
+        });
+        if !stored {
             return Err(format!("no page store at {store:#x}"));
         }
-        let nav = code
-            .into_iter()
-            .find(|ins| ins.flow_control() != FlowControl::Next)
-            .and_then(|ins| call_target(image, &ins))
-            .ok_or_else(|| format!("no call after the page store at {store:#x}"))?;
-        if page_read(image, nav, args[0]) != Some(page_at) {
+        let mut nav = None;
+        for insn in &code[1..] {
+            match insn.op {
+                Op::Call(_) => nav = callee(image, insn),
+                Op::Jump(_) | Op::Branch(_) | Op::Return | Op::Trap => break,
+                _ => {}
+            }
+            if nav.is_some() {
+                break;
+            }
+        }
+        let nav = nav.ok_or_else(|| format!("no call after the page store at {store:#x}"))?;
+        if page_read(image, nav, flow::argument_registers(cpu)[0]) != Some(page_at) {
             return Err(format!("{nav:#x} reads another page field"));
         }
         Ok(nav)
     })
     .named("settings nav bridge")?;
+    if image.arm64 {
+        return sidebar_arm64(image, render, page_at, nav, icons);
+    }
 
     let mut loops = Vec::new();
     for id in image.find(b"USER_SETTINGS_USER_SECTION") {
@@ -2324,111 +1958,9 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
     })
 }
 
-fn page_read_arm64(image: &Image, function: usize, arg: u8) -> Option<usize> {
-    let mut copies = vec![arg];
-    let step = |copies: &mut Vec<u8>, ins: Ins| -> Option<usize> {
-        match ins {
-            Ins::MovReg { rd, rm } if rd < 31 => {
-                copies.retain(|&r| r != rd);
-                if copies.contains(&rm) {
-                    copies.push(rd);
-                }
-            }
-            Ins::Load {
-                rt,
-                rn,
-                offset,
-                size: 1,
-                mode: Addressing::Offset,
-                simd: false,
-            } if offset >= 0 && copies.contains(&rn) => {
-                let _ = rt;
-                return Some(offset as usize);
-            }
-            Ins::Load { rt, simd: false, .. } if rt < 31 => {
-                copies.retain(|&r| r != rt);
-            }
-            Ins::Add { rd, .. } | Ins::Mov { rd, .. } | Ins::Adrp { rd, .. } if rd < 31 => {
-                copies.retain(|&r| r != rd);
-            }
-            _ => {}
-        }
-        None
-    };
-    for (_, ins) in decode_arm64(image, function, 0x200).ok()? {
-        if let Ins::Bl(helper) = ins {
-            // LLVM may outline argument-to-callee-saved register moves (`mov x21, x1; mov x19, x0; ret`).
-            if let Ok(body) = decode_arm64(image, helper, 32)
-                && let Some(ret_idx) = body.iter().position(|&(_, h)| matches!(h, Ins::Ret))
-            {
-                let pure = body[..ret_idx].iter().all(|&(_, h)| {
-                    !matches!(
-                        h,
-                        Ins::Bl(_)
-                            | Ins::Blr(_)
-                            | Ins::B(_)
-                            | Ins::Br(_)
-                            | Ins::BCond { .. }
-                            | Ins::Cbz { .. }
-                            | Ins::Tbz { .. }
-                    )
-                });
-                if pure {
-                    for &(_, h) in &body[..ret_idx] {
-                        if let Some(off) = step(&mut copies, h) {
-                            return Some(off);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(off) = step(&mut copies, ins) {
-            return Some(off);
-        }
-    }
-    None
-}
-
-fn sidebar_arm64(image: &Image, render: usize, icons: &[&str]) -> Result<Sidebar, String> {
-    let page_at = page_read_arm64(image, render, 0).ok_or("settings active page field missing")?;
-
-    // The settings view stores a new page byte (`strb Wt, [Xn, #page_at]`), then calls the nav bridge.
+fn sidebar_arm64(image: &Image, render: usize, page_at: usize, nav: usize, icons: &[&str]) -> Result<Sidebar, String> {
     let code = image.code().ok_or("executable code range missing")?;
     let code_bytes = code.read(code.base, code.size).ok_or("code outside image")?;
-    let mut nav_candidates = Vec::new();
-    for (i, chunk) in code_bytes.as_chunks::<4>().0.iter().enumerate() {
-        let word = u32::from_le_bytes(*chunk);
-        let pc = code.base + i * 4;
-        if let Ins::Store {
-            rn,
-            offset,
-            size: 1,
-            mode: Addressing::Offset,
-            simd: false,
-            ..
-        } = arm64::decode(word, pc)
-            && rn < 29
-            && offset as usize == page_at
-        {
-            nav_candidates.push(pc);
-        }
-    }
-    let nav = choose(nav_candidates, Survivors::Agree, |store| {
-        let nav = decode_arm64(image, store + 4, 24)?
-            .into_iter()
-            .find_map(|(pc, ins)| match ins {
-                Ins::Bl(target) => unwrap_arm64_call(image, pc, target),
-                _ => None,
-            })
-            .ok_or_else(|| format!("no call after the page store at {store:#x}"))?;
-        if page_read_arm64(image, nav, 0) != Some(page_at) {
-            return Err(format!("{nav:#x} reads another page field"));
-        }
-        Ok(nav)
-    })
-    .named("settings nav bridge")?;
-
     let is_section = |entry: usize| {
         let word = |i: usize| {
             image

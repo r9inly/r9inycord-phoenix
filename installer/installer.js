@@ -12,7 +12,11 @@ const INJECTOR_NAMES = { win32: "r9inycord-inject.exe", linux: "r9inycord-inject
 const LOADER_NAMES = { win32: "r9inycord.dll", linux: "libr9inycord.so", darwin: "libr9inycord.dylib" };
 
 const exists = p => { try { fs.statSync(p); return true; } catch { return false; } };
-const run = (cmd, args) => new Promise(res => execFile(cmd, args, { windowsHide: true, timeout: 90_000 }, (err, stdout, stderr) => res({ err, stdout, stderr })));
+// `input` answers the injector's prompts (like "apply R9inycord 2 branding? [Y/n]") so it never waits on stdin.
+const run = (cmd, args, input = "") => new Promise(res => {
+  const child = execFile(cmd, args, { windowsHide: true, timeout: 90_000 }, (err, stdout, stderr) => res({ err, stdout, stderr }));
+  child.stdin?.end(input);
+});
 
 function payloadVersion() {
   try { return JSON.parse(fs.readFileSync(path.join(PAYLOAD_DIR, "update.json"), "utf8")).version; } catch { return "unknown"; }
@@ -125,7 +129,7 @@ async function install(entry) {
   const missing = checkPayload();
   if (missing.length) throw new Error(`The installer is missing: ${missing.join(", ")}. Please download a fresh copy.`);
   await closeDiscord(entry);
-  const res = await run(injector(), ["--install", entry.resources]);
+  const res = await run(injector(), ["--install", entry.resources], "y\n");
   if (res.err || /^(error|fail)/i.test((res.stdout || "").trim())) {
     const detail = (res.stderr || res.stdout || res.err?.message || "").trim();
     throw new Error(`Install failed. ${detail}`);

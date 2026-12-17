@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use super::locate::{abi, branch_target, call_target, decode_arm64, unwrap_arm64_call};
+use super::locate::{abi, call_target, decode_arm64, unwrap_arm64_call};
 use super::{BASICS, Button, CONTROLS, Callback, CallbackVtable, Div, Gpui, SharedString, anchor, direct_calls};
 use crate::api::SharedStringRefusal;
 use crate::utils::arguments;
@@ -17,7 +17,7 @@ use crate::utils::arm64;
 use crate::utils::arm64::{Addressing, Ins};
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
-use crate::utils::image::{Image, Survivors, choose};
+use crate::utils::image::{Image, Slots, Survivors, choose};
 use crate::utils::ops::{self, Op, Operand};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +178,8 @@ struct Inputs {
     input_child: usize,
 }
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
+// TextArea::new and its Div child. The TextArea takes the same FieldState as TextInput.
+static AREAS: OnceLock<[usize; 2]> = OnceLock::new();
 static PLACEHOLDER: OnceLock<usize> = OnceLock::new();
 // The strong FieldState handle is never dropped, so the entity keeps its text and focus.
 struct Field {
@@ -231,10 +233,12 @@ pub(crate) fn workspace_id() -> u64 {
     WORKSPACE.load(Ordering::Relaxed)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(super) fn enter_gpui_busy() {
     GPUI_BUSY_DEPTH.fetch_add(1, Ordering::AcqRel);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(super) fn leave_gpui_busy() {
     GPUI_BUSY_DEPTH.fetch_sub(1, Ordering::AcqRel);
 }
@@ -844,126 +848,75 @@ fn profile_drop(profile: &Profile) -> Option<usize> {
 }
 
 fn profile_drop_in(image: &Image, profile: &Profile) -> Option<usize> {
-    if image.arm64 {
-        let mut drops: Vec<usize> = callers(image, profile.wrapper)
-            .into_iter()
-            .filter_map(|at| {
-                let start = image.function_start(at)?;
-                let insns = decode_arm64(image, start, (at + 0x40).saturating_sub(start)).ok()?;
-                let call = insns.iter().position(|&(pc, _)| pc == at)?;
-                let sret = insns[..call].iter().rev().find_map(|&(_, ins)| match ins {
-                    Ins::Add {
-                        rd: 8,
-                        rn,
-                        imm,
-                        flags: false,
-                    } if rn == 29 || rn == 31 => Some((rn, imm)),
-                    _ => None,
-                })?;
-                let after = &insns[call + 1..];
-                let next = after.iter().position(|&(_, ins)| matches!(ins, Ins::Bl(_)))?;
-                let option_guard = next == 3
-                    && matches!(
-                        (after[0].1, after[1].1),
-                        (
-                            Ins::Load {
-                                rt,
-                                rn,
-                                offset,
-                                size: 4,
-                                mode: Addressing::Offset,
-                                simd: false,
-                            },
-                            Ins::Cbz {
-                                rt: crt,
-                                nonzero: false,
-                                ..
-                            }
-                        ) if rt == crt && (rn, offset) == sret
-                    );
-                if next == 0
-                    || (!option_guard
-                        && after[..next]
-                            .iter()
-                            .any(|&(_, ins)| matches!(ins, Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. })))
-                {
-                    return None;
-                }
-                let matches_slot = matches!(
-                    after[next - 1].1,
-                    Ins::Add {
-                        rd: 0,
-                        rn,
-                        imm,
-                        flags: false,
-                    } if (rn, imm) == sret
-                );
-                if !matches_slot {
-                    return None;
-                }
-                let (pc, Ins::Bl(target)) = after[next] else {
-                    return None;
-                };
-                unwrap_arm64_call(image, pc, target)
-            })
-            .collect();
-        drops.sort_unstable();
-        drops.dedup();
-        let same_size = drops.first().and_then(|&first| {
-            let (fs, fe) = image.function_bounds(first)?;
-            drops
-                .iter()
-                .all(|&d| image.function_bounds(d).is_some_and(|(s, e)| e - s == fe - fs))
-                .then_some(first)
-        });
-        if same_size.is_none() {
-            crate::log("settings: profile view drop not found, opened profiles leak their view");
-        }
-        return same_size;
-    }
-    let (args, _) = abi(image);
-    // Other callers pass the view on instead; the drop is the call whose first argument
-    // `lea` names the same stack slot the wrapper returned into. Linux calls through the GOT.
-    let mut drops: Vec<(bool, usize)> = image
-        .callers(profile.wrapper)
+    let abi = arguments::abi(image).ok()?;
+    let (output, first) = (flow::output_register(abi), flow::argument_registers(abi)[0]);
+    // Other callers pass the view on instead; the drop is the next call, its first argument formed right before
+    // it as the stack slot the wrapper returned into. Canary checks the view's tag before the drop, where older
+    // builds check it inside.
+    let mut drops: Vec<(bool, usize)> = callers(image, profile.wrapper)
         .into_iter()
-        .filter(|&at| image.read(at, 1) != Some(&[0xE9][..]))
         .filter_map(|at| {
-            let instructions = code_from(image, image.function_start(at)?, at + 0x40)?;
-            let call = instructions.iter().position(|ins| ins.ip() as usize == at)?;
-            let slot = |ins: &Instruction| {
-                (ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == args[0])
-                    .then(|| (ins.memory_base(), ins.memory_displacement64()))
-            };
-            let sret = instructions[..call].iter().rev().find_map(slot)?;
-            let after = &instructions[call + 1..];
-            let next = after.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            if next == 0 || slot(&after[next - 1]) != Some(sret) {
-                return None;
-            }
-            // Canary checks the view's tag before the drop, where older builds check it inside.
-            let mut jumps = after[..next].iter().filter(|ins| ins.is_jcc_short_or_near());
-            let guarded = match (jumps.next(), jumps.next()) {
-                (None, _) => false,
-                (Some(jump), None) if jump.mnemonic() == Mnemonic::Je => {
-                    // Linux pops the stack arguments first.
-                    let tag = after
-                        .iter()
-                        .find(|ins| !matches!(ins.mnemonic(), Mnemonic::Nop | Mnemonic::Add))?;
-                    if tag.mnemonic() != Mnemonic::Cmp
-                        || (tag.memory_base(), tag.memory_displacement64()) != sret
-                        || tag.try_immediate(1).is_ok_and(|imm| imm != 0)
-                    {
-                        return None;
-                    }
-                    true
+            let start = image.function_start(at)?;
+            let (mut slot, mut tag, mut previous) = (None, None, None);
+            let (mut tested, mut guarded) = (false, false);
+            flow::walk(image, start, at + 0x40, |insn, state| {
+                let before = previous.replace(*insn);
+                if insn.at == at {
+                    slot = Some(state.value(output)).filter(|slot| matches!(slot, Value::Stack(_)));
+                    return match (insn.op, slot) {
+                        (Op::Call(_), Some(_)) => ControlFlow::Continue(()),
+                        _ => ControlFlow::Break(None),
+                    };
                 }
-                _ => return None,
-            };
-            let drop = *direct_calls(image, after[next].ip() as usize, after[next].len(), false)
-                .ok()?
-                .first()?;
-            Some((guarded, drop))
+                let Some(slot) = slot else {
+                    return ControlFlow::Continue(());
+                };
+                let of_slot = |operand| match operand {
+                    Operand::Mem(mem) => state.address(mem, 0) == slot,
+                    Operand::Reg(reg) => tag == Some(reg),
+                    Operand::Imm(_) => false,
+                };
+                if let ops::Flags::Compared(compared) = insn.flags {
+                    tested = !compared.and && of_slot(compared.lhs) && compared.rhs == Operand::Imm(0);
+                }
+                match insn.op {
+                    Op::Call(_) => {
+                        if state.argument(0) != slot
+                            || before.is_none_or(|before: ops::Insn| before.writes & first.bit() == 0)
+                        {
+                            return ControlFlow::Break(None);
+                        }
+                        let drop = direct_calls(image, insn.at, insn.len, false)
+                            .ok()
+                            .and_then(|calls| calls.first().copied());
+                        return ControlFlow::Break(drop.map(|drop| (guarded, drop)));
+                    }
+                    Op::Branch(_) => {
+                        let guard = match insn.condition {
+                            Some(ops::Condition::Flags(ops::Cond::Equal)) => tested,
+                            Some(ops::Condition::Compared(compared, ops::Cond::Equal)) => {
+                                !compared.and && of_slot(compared.lhs) && compared.rhs == Operand::Imm(0)
+                            }
+                            _ => false,
+                        };
+                        if !guard || guarded {
+                            return ControlFlow::Break(None);
+                        }
+                        guarded = true;
+                    }
+                    _ => {}
+                }
+                if insn.writes & tag.map_or(0, |tag: ops::Reg| tag.bit()) != 0 {
+                    tag = None;
+                }
+                if let Op::Load { dst, mem, .. } = insn.op
+                    && state.address(mem, 0) == slot
+                {
+                    tag = Some(dst);
+                }
+                ControlFlow::Continue(())
+            })
+            .flatten()
         })
         .collect();
     drops.sort_unstable();
@@ -971,20 +924,20 @@ fn profile_drop_in(image: &Image, profile: &Profile) -> Option<usize> {
     if drops.first().is_some_and(|&(guarded, _)| !guarded) {
         drops.retain(|&(guarded, _)| !guarded);
     }
-    let [(_, drop)] = drops[..] else {
+    let same_size = drops.first().and_then(|&(_, first)| {
+        if drops.len() == 1 {
+            return Some(first);
+        }
+        let (start, end) = image.function_bounds(first)?;
+        drops
+            .iter()
+            .all(|&(_, drop)| image.function_bounds(drop).is_some_and(|(s, e)| e - s == end - start))
+            .then_some(first)
+    });
+    if same_size.is_none() {
         crate::log("settings: profile view drop not found, opened profiles leak their view");
-        return None;
-    };
-    Some(drop)
-}
-
-fn code_from(image: &Image, start: usize, end: usize) -> Option<Vec<Instruction>> {
-    let bytes = image.read(start, end.checked_sub(start)?)?;
-    Some(
-        Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
-            .into_iter()
-            .collect(),
-    )
+    }
+    same_size
 }
 
 extern "C-unwind" fn detour_update_entity(
@@ -1547,12 +1500,9 @@ unsafe extern "C-unwind" fn on_close_view(
     crate::components::plugin_modal::on_closed();
 }
 
-// ASM: the host key thunk is `call reader; mov rcx, rax; add rsp; jmp leaf`, the leaf loads two Workspace fields and jumps to the rax:rdx key helper.
+// The host key thunk passes what the Workspace reader returns to a leaf that returns two words of it, a field and
+// what a call makes of a pointer into it.
 fn prepare_scope(image: &Image) -> Result<usize, String> {
-    if image.arm64 {
-        return prepare_scope_arm64(image);
-    }
-    let (args, _) = abi(image);
     let mut readers: Vec<usize> = image
         .find(WORKSPACE_TYPE.as_bytes())
         .into_iter()
@@ -1561,301 +1511,143 @@ fn prepare_scope(image: &Image) -> Result<usize, String> {
         .collect();
     readers.sort_unstable();
     readers.dedup();
+    let reads_app_and_id = |function: usize| {
+        let mut loads = Vec::new();
+        flow::walk(image, function, function + SCOPE_HEAD, |insn, state| {
+            match insn.op {
+                Op::Call(_) | Op::Jump(_) | Op::Return => return ControlFlow::Break(()),
+                Op::Load { pair, mem, size, .. } => {
+                    if let Value::Loaded {
+                        from: Holder::Argument(0),
+                        offset,
+                        size,
+                    } = state.load(mem, 0, size)
+                    {
+                        loads.push((offset, size));
+                        loads.extend(pair.map(|_| (offset + i64::from(size), size)));
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        loads.contains(&(0, 8)) && (loads.contains(&(8, 8)) || loads.contains(&(8, 4)) && loads.contains(&(12, 4)))
+    };
     choose(readers, Survivors::One, |reader| {
-        let lookup = *direct_calls(image, reader, 0x24, false)?
+        let lookup = *direct_calls(image, reader, SCOPE_HEAD, false)?
             .first()
             .ok_or("no entity lookup")?;
-        let loads = |at: u64, size: MemorySize| {
-            move |ins: &Instruction| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && ins.memory_base() == args[0]
-                    && ins.memory_index() == Register::None
-                    && ins.memory_displacement64() == at
-                    && ins.memory_size() == size
-            }
-        };
-        let reads_app_and_id = |head: &[Instruction]| {
-            let id = head.iter().any(loads(8, MemorySize::UInt64))
-                || (head.iter().any(loads(8, MemorySize::UInt32)) && head.iter().any(loads(12, MemorySize::UInt32)));
-            head.iter().any(loads(0, MemorySize::UInt64)) && id
-        };
-        let reader_head: Vec<_> = code(image, reader, 0x24)?
-            .into_iter()
-            .take_while(|ins| !matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret))
-            .collect();
-        let lookup_head: Vec<_> = code(image, lookup, 0x20)?
-            .into_iter()
-            .take_while(|ins| !matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret))
-            .collect();
-        if !reads_app_and_id(&reader_head) && !reads_app_and_id(&lookup_head) {
+        if !reads_app_and_id(reader) && !reads_app_and_id(lookup) {
             return Err(format!("{lookup:#x} does not read an app and an entity id"));
         }
         choose(callers(image, reader), Survivors::One, |site| {
-            host_key_thunk(image, site, args)
+            host_key_thunk(image, reader, site)
         })
         .named("host key thunk")
     })
     .named("workspace host key fn")
 }
 
-const MAX_INSTRUCTION: usize = 15;
+const SCOPE_HEAD: usize = 0x40;
 
-fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usize, String> {
-    let start = image.function_start(site).ok_or("thunk outside a function")?;
-    if site - start > MAX_INSTRUCTION {
-        return Err(format!("{site:#x} is not a read then jump thunk"));
-    }
-    let thunk = code(image, start, site + 0x20 - start)?;
-    let call = thunk
-        .iter()
-        .position(|ins| ins.ip() as usize == site)
-        .ok_or("thunk call not decoded")?;
-    let leaf = match &thunk[call..] {
-        [_, mov, _, jmp, ..]
-            if call <= 1
-                && mov.mnemonic() == Mnemonic::Mov
-                && mov.op0_register() == args[0]
-                && mov.op1_register() == Register::RAX
-                && jmp.mnemonic() == Mnemonic::Jmp =>
-        {
-            branch_target(image, jmp)
-        }
+fn host_key_thunk(image: &Image, reader: usize, site: usize) -> Result<usize, String> {
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("host key thunk"))?;
+    let high = match abi {
+        arguments::Abi::Win64 | arguments::Abi::SysV => ops::Reg(2),
+        arguments::Abi::Arm64 => ops::Reg(1),
+    };
+    let (start, end) = image.function_bounds(site).ok_or("thunk outside a function")?;
+    let frame = ops::Reg::SP.bit() | flow::frame_register(abi).bit();
+    let jumped = |target: ops::Target| match target {
+        ops::Target::Direct(at) => Some(at),
+        ops::Target::Slot(slot) => image.slot(slot, Slots::InCode),
         _ => None,
-    }
+    };
+    let leaf = flow::walk(image, start, end, |insn, state| match insn.op {
+        _ if insn.at < site && insn.writes & !frame == 0 && !matches!(insn.op, Op::Call(_)) => {
+            ControlFlow::Continue(())
+        }
+        Op::Call(_) if insn.at == site => ControlFlow::Continue(()),
+        Op::Jump(target) if insn.at > site && state.argument(0) == Value::Returned(Some(reader)) => {
+            ControlFlow::Break(jumped(target))
+        }
+        Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Return | Op::Trap => ControlFlow::Break(None),
+        _ if insn.at < site => ControlFlow::Break(None),
+        _ => ControlFlow::Continue(()),
+    })
+    .flatten()
     .ok_or_else(|| format!("{site:#x} is not a read then jump thunk"))?;
-    let helper = match code(image, leaf, 0x20)?.as_slice() {
-        [load, field, mov, jmp, ..]
-            if load.mnemonic() == Mnemonic::Mov
-                && load.op0_register() == Register::RAX
-                && load.memory_base() == args[0]
-                && field.mnemonic() == Mnemonic::Lea
-                && field.op0_register() == args[1]
-                && field.memory_base() == args[0]
-                && mov.op0_register() == args[0]
-                && mov.op1_register() == Register::RAX
-                && jmp.mnemonic() == Mnemonic::Jmp =>
-        {
-            branch_target(image, jmp)
-        }
-        // Canary inlines the helper into the leaf.
-        [_, load, field, call, ..] | [_, _, load, field, call, ..]
-            if load.mnemonic() == Mnemonic::Mov
-                && load.memory_base() == args[0]
-                && field.mnemonic() == Mnemonic::Add
-                && field.op0_register() == args[0]
-                && call.mnemonic() == Mnemonic::Call =>
-        {
-            Some(leaf)
-        }
-        _ => None,
-    }
-    .ok_or_else(|| format!("{leaf:#x} is not a Workspace field leaf"))?;
-    let pair = code(image, helper, 0x20)?
-        .into_iter()
-        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-        .any(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == Register::RDX
-                && ins.op1_register() == Register::RAX
-        });
-    if !pair {
-        return Err(format!("{helper:#x} does not return a pair"));
-    }
-    let used = callers(image, start).into_iter().any(|caller| {
-        code(image, caller, 0x20).is_ok_and(|after| {
-            after.iter().skip(1).take(4).any(|ins| {
-                ins.op_count() > 1 && ins.op1_kind() == OpKind::Register && ins.op1_register() == Register::RDX
-            })
-        })
-    });
-    if !used {
-        return Err(format!("no caller of {start:#x} reads the second word of the key"));
-    }
-    Ok(start)
-}
-
-fn prepare_scope_arm64(image: &Image) -> Result<usize, String> {
-    let mut readers: Vec<usize> = image
-        .find(WORKSPACE_TYPE.as_bytes())
-        .into_iter()
-        .flat_map(|name| image.lea_refs(name))
-        .filter_map(|site| image.function_start(site))
-        .collect();
-    readers.sort_unstable();
-    readers.dedup();
-    let reads_pair = |func: usize| -> bool {
-        let check_body = |addr: usize, len: usize| -> bool {
-            let Ok(insns) = decode_arm64(image, addr, len) else {
-                return false;
-            };
-            let mut has0 = false;
-            let mut has8 = false;
-            for &(_, ins) in &insns {
-                match ins {
-                    Ins::Load {
-                        rn: 0,
-                        offset: 0,
-                        size: 8,
-                        simd: false,
-                        ..
-                    } => has0 = true,
-                    Ins::Load {
-                        rn: 0,
-                        offset: 8,
-                        size: 8 | 4,
-                        simd: false,
-                        ..
-                    }
-                    | Ins::LoadPair {
-                        rn: 0,
-                        offset: 8,
-                        simd: false,
-                        ..
-                    } => has8 = true,
-                    Ins::LoadPair {
-                        rn: 0,
-                        offset: 0,
-                        size: 8,
-                        simd: false,
-                        ..
-                    } => {
-                        has0 = true;
-                        has8 = true;
-                    }
-                    Ins::Bl(_) | Ins::B(_) | Ins::Ret => break,
-                    _ => {}
+    let ends = |function: usize| {
+        let (mut passed, mut fresh, mut called) = (Vec::new(), false, false);
+        flow::walk(image, function, function + 0x40, |insn, state| {
+            match insn.op {
+                Op::Call(_) => {
+                    passed.push(state.argument(0));
+                    (fresh, called) = (true, false);
+                }
+                Op::Return => return ControlFlow::Break((None, state.value(ops::Reg(0)), called, passed.clone())),
+                Op::Jump(target) => {
+                    let tail = Some((target, state.argument(1)));
+                    return ControlFlow::Break((tail, state.argument(0), false, passed.clone()));
+                }
+                Op::Move { dst, src: ops::Reg(0) } if dst == high => called = fresh,
+                _ => {
+                    called &= insn.writes & high.bit() == 0;
+                    fresh &= insn.writes & ops::Reg(0).bit() == 0;
                 }
             }
-            has0 && has8
-        };
-        if check_body(func, 0x30) {
-            return true;
-        }
-        decode_arm64(image, func, 0x24).ok().is_some_and(|insns| {
-            insns.iter().any(|&(_, ins)| match ins {
-                Ins::Bl(helper) => check_body(helper, 0x20),
-                _ => false,
-            })
+            ControlFlow::Continue(())
         })
     };
-    choose(readers, Survivors::One, |reader| {
-        let lookup = *direct_calls(image, reader, 0x34, false)?
-            .first()
-            .ok_or("no entity lookup")?;
-        if !reads_pair(reader) && !reads_pair(lookup) {
-            return Err(format!("{lookup:#x} does not read an app and an entity id"));
-        }
-        choose(callers(image, reader), Survivors::One, |site| {
-            host_key_thunk_arm64(image, site)
-        })
-        .named("host key thunk")
-    })
-    .named("workspace host key fn")
-}
-
-fn host_key_thunk_arm64(image: &Image, site: usize) -> Result<usize, String> {
-    let start = image.function_start(site).ok_or("thunk outside a function")?;
-    if site - start > 16 {
-        return Err(format!("{site:#x} is not a read then jump thunk"));
-    }
-    let thunk = decode_arm64(image, start, (site + 16) - start)?;
-    let call = thunk
-        .iter()
-        .position(|&(pc, _)| pc == site)
-        .ok_or("thunk call not decoded")?;
-    let leaf = match &thunk[call..] {
-        [_, (_, Ins::LoadPair { rt: 29, rt2: 30, .. }), (_, Ins::B(leaf)), ..] if call <= 2 => *leaf,
-        _ => return Err(format!("{site:#x} is not a read then jump thunk")),
+    let field = |value: Value| {
+        matches!(
+            value,
+            Value::Loaded {
+                from: Holder::Argument(0),
+                size: 8,
+                ..
+            }
+        )
     };
-    let leaf_code = decode_arm64(image, leaf, 0x34)?;
-    let pair = match leaf_code.as_slice() {
-        [
-            (
-                _,
-                Ins::Load {
-                    rt,
-                    rn: 0,
-                    size: 8,
-                    simd: false,
-                    ..
-                },
-            ),
-            (
-                _,
-                Ins::Add {
-                    rd: 1,
-                    rn: 0,
-                    flags: false,
-                    ..
-                },
-            ),
-            (_, Ins::MovReg { rd: 0, rm }),
-            (_, Ins::B(helper)),
-            ..,
-        ] if rm == rt => decode_arm64(image, *helper, 0x30)?
-            .into_iter()
-            .take_while(|&(_, ins)| !matches!(ins, Ins::Ret))
-            .any(|(_, ins)| matches!(ins, Ins::MovReg { rd: 1, rm: 0 })),
-        _ => {
-            // Inlined pair return: `ldr xS, [x0, #..]; add x0, x0, #..; bl _; mov x1, x0; mov x0, xS`, newer builds
-            // call twice.
-            let calls = leaf_code
-                .iter()
-                .take_while(|(_, ins)| !matches!(ins, Ins::Ret))
-                .filter(|(_, ins)| matches!(ins, Ins::Bl(_)))
-                .count();
-            leaf_code.windows(calls + 4).any(|w| {
-                matches!(
-                    (w[0].1, w[1].1, w[2].1, w[calls + 1].1, w[calls + 2].1, w[calls + 3].1),
-                    (
-                        Ins::Load {
-                            rt,
-                            rn: 0,
-                            size: 8,
-                            simd: false,
-                            ..
-                        },
-                        Ins::Add {
-                            rd: 0,
-                            rn: 0,
-                            flags: false,
-                            ..
-                        },
-                        Ins::Bl(_),
-                        Ins::Bl(_),
-                        Ins::MovReg { rd: 1, rm: 0 },
-                        Ins::MovReg { rd: 0, rm },
-                    ) if rm == rt
-                )
-            })
-        }
+    let inside = |value: &Value| {
+        matches!(
+            value,
+            Value::Offset {
+                from: Holder::Argument(0),
+                ..
+            }
+        )
+    };
+    let pair = match ends(leaf) {
+        Some((None, first, true, passed)) => field(first) && passed.iter().any(inside),
+        Some((Some((target, second)), first, _, _)) if field(first) && inside(&second) => jumped(target)
+            .and_then(ends)
+            .is_some_and(|(tail, first, called, passed)| {
+                tail.is_none() && called && first == Value::Argument(0) && passed.contains(&Value::Argument(1))
+            }),
+        _ => false,
     };
     if !pair {
         return Err(format!("{leaf:#x} is not a Workspace field leaf returning a pair"));
     }
     let used = callers(image, start).into_iter().any(|caller| {
-        decode_arm64(image, caller, 0x1c).is_ok_and(|after| {
-            after.iter().skip(1).take(5).any(|&(_, ins)| match ins {
-                Ins::MovReg { rm: 1, .. }
-                | Ins::Store { rt: 1, .. }
-                | Ins::StorePair { rt: 1, .. }
-                | Ins::StorePair { rt2: 1, .. } => true,
-                Ins::Bl(helper) => decode_arm64(image, helper, 0x18).is_ok_and(|h| {
-                    h.iter()
-                        .take_while(|&&(_, hi)| !matches!(hi, Ins::Ret))
-                        .any(|&(_, hi)| {
-                            matches!(
-                                hi,
-                                Ins::MovReg { rm: 1, .. }
-                                    | Ins::Store { rt: 1, .. }
-                                    | Ins::StorePair { rt: 1, .. }
-                                    | Ins::StorePair { rt2: 1, .. }
-                            )
-                        })
-                }),
-                _ => false,
-            })
-        })
+        flow::walk_outlined(
+            image,
+            flow::Returns::InRegister,
+            caller,
+            caller + 0x20,
+            |insn, state| {
+                let read = (0..64u8)
+                    .map(ops::Reg)
+                    .any(|reg| insn.reads & reg.bit() != 0 && state.value(reg) == Value::SecondReturned(Some(start)));
+                if read {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
+        .is_some()
     });
     if !used {
         return Err(format!("no caller of {start:#x} reads the second word of the key"));
@@ -1864,53 +1656,45 @@ fn host_key_thunk_arm64(image: &Image, site: usize) -> Result<usize, String> {
 }
 
 fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
-    if image.arm64 {
-        return prepare_avatars_arm64(image);
-    }
-    let (_, args32) = abi(image);
     // Avatar::new(&str) is called right before this lea, then the image calls.
     let site = anchor(image, b"a11y-preview-status")?;
     let (start, end) = image.function_bounds(site).ok_or("avatar preview function missing")?;
-    let (before, after): (Vec<_>, Vec<_>) = code(image, start, end - start)?
+    let (before, after): (Vec<_>, Vec<_>) = ops::code(image, start, end)
         .iter()
-        .filter(|ins| ins.mnemonic() == Mnemonic::Call)
-        .filter_map(|ins| {
-            Some((
-                ins.ip() as usize,
-                *direct_calls(image, ins.ip() as usize, ins.len(), false).ok()?.first()?,
-            ))
-        })
+        .filter(|insn| matches!(insn.op, Op::Call(_)))
+        .filter_map(|insn| Some((insn.at, *direct_calls(image, insn.at, insn.len, false).ok()?.first()?)))
         .filter(|&(_, target)| !(start..end).contains(&target))
         .partition(|&(at, _)| at < site);
     let (Some(&(_, new)), [_, setters @ ..]) = (before.last(), after.as_slice()) else {
         return Err("avatar preview calls missing".to_owned());
     };
-    // Avatar::new sets the ring (none) and the size index (3, 32px) with one word
-    // store, `mov word [reg+imm32], 0x3ff`; the size is its high byte.
-    let size = code(image, new, 0x100)?
-        .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_kind() == OpKind::Memory
-                && ins.op1_kind() == OpKind::Immediate16
-                && ins.immediate16() == 0x3ff
-        })
-        .map(|ins| ins.memory_displacement64() as usize + 1)
-        .ok_or("Avatar size field missing")?;
+    // Avatar::new sets the ring (none) and the size index (3, 32px) with one 16-bit store of 0x3ff; the size is
+    // its high byte.
+    let size = flow::walk_with_output(image, new, new + 0x100, |insn, state| match insn.op {
+        Op::Store { src, mem, size: 2, .. } if state.operand(src) == Value::Constant(0x3ff) => {
+            match state.address(mem, 1) {
+                Value::Offset {
+                    from: Holder::Output,
+                    offset,
+                } if offset > 0 => ControlFlow::Break(offset as usize),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .ok_or("Avatar size field missing")?;
     let name = b"mana_gpui::components::avatar::Avatar";
-    let converts: Vec<_> = after
+    let mut converts: Vec<usize> = after
         .iter()
         .map(|&(_, target)| target)
         .filter(|&at| {
-            code(image, at, 0x80).is_ok_and(|body| {
-                body.iter().any(|ins| {
-                    ins.mnemonic() == Mnemonic::Lea
-                        && ins.memory_base() == Register::RIP
-                        && image.read(ins.memory_displacement64() as usize, name.len()) == Some(&name[..])
-                })
-            })
+            flow::addresses(image, at, at + 0xc0)
+                .iter()
+                .any(|&(_, to)| image.read(to, name.len()) == Some(&name[..]))
         })
         .collect();
+    converts.sort_unstable();
+    converts.dedup();
     let [into_any] = converts.as_slice() else {
         return Err(format!(
             "Avatar into AnyElement not unique ({} matches)",
@@ -1919,13 +1703,18 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
     };
     let into_any = *into_any;
     let copied_len = |setter: usize| {
-        code(image, setter, 0x100).ok()?.windows(4).find_map(|copy| {
-            (copy[0].mnemonic() == Mnemonic::Mov
-                && copy[0].op0_register() == args32[2]
-                && copy[0].op1_kind() == OpKind::Immediate32
-                && copy[1..].iter().any(|ins| ins.mnemonic() == Mnemonic::Call))
-            .then(|| copy[0].immediate32() as usize)
-        })
+        let body = setter..setter + 0x100;
+        flow::walk_outlined(
+            image,
+            flow::Returns::InRegister,
+            setter,
+            body.end,
+            |insn, state| match (insn.op, state.argument(2)) {
+                (Op::Jump(ops::Target::Direct(at)), _) if body.contains(&at) => ControlFlow::Continue(()),
+                (Op::Call(_) | Op::Jump(_), Value::Constant(len)) => ControlFlow::Break(len as usize),
+                _ => ControlFlow::Continue(()),
+            },
+        )
     };
     let (from_string, flag, source, avatar_len) = setters
         .windows(4)
@@ -1938,26 +1727,36 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         ));
     }
     let url = crate::api::users::avatar_url_builder(image)?;
+    let one = Value::Constant(u64::from(1.0f32.to_bits()));
     let options = callers(image, url).into_iter().any(|site| {
         let Some(start) = image.function_start(site) else {
             return false;
         };
-        code(image, start, site - start).is_ok_and(|before| {
-            let near = &before[before.len().saturating_sub(16)..];
-            near.iter().any(|scale| {
-                scale.mnemonic() == Mnemonic::Mov
-                    && scale.memory_size() == MemorySize::UInt32
-                    && scale.memory_displacement64() == 4
-                    && scale.op1_kind() == OpKind::Immediate32
-                    && scale.immediate32() == 1.0f32.to_bits()
-                    && near.iter().any(|flags| {
-                        flags.op0_kind() == OpKind::Memory
-                            && flags.memory_size() == MemorySize::UInt16
-                            && flags.memory_base() == scale.memory_base()
-                            && flags.memory_displacement64() == 8
-                    })
-            })
-        })
+        let code = ops::code(image, start, site);
+        let near = code.len().checked_sub(16).map_or(start, |first| code[first].at);
+        let (mut outer, mut scales, mut flags) = (start, Vec::new(), Vec::new());
+        flow::walk_outlined::<()>(image, flow::Returns::InRegister, start, site, |insn, state| {
+            if (start..site).contains(&insn.at) {
+                outer = insn.at;
+            }
+            if let Op::Store { src, pair, mem, size } = insn.op
+                && outer >= near
+            {
+                if size == 4 && state.operand(src) == one {
+                    scales.push(state.address(mem, 4));
+                }
+                if size == 4 && pair.is_some_and(|pair| state.value(pair) == one) {
+                    scales.push(state.address(mem, 8));
+                }
+                if size == 2 {
+                    flags.push(state.address(mem, 0));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        scales
+            .iter()
+            .any(|scale| *scale != Value::Unknown && flags.contains(scale))
     });
     if !options {
         return Err("avatar url options changed".to_owned());
@@ -1976,229 +1775,6 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         session,
         url,
         image: from_string,
-        image_flag: flag,
-        new,
-        source,
-        into_any,
-        size,
-    })
-}
-
-fn prepare_avatars_arm64(image: &Image) -> Result<Avatars, String> {
-    let site = anchor(image, b"a11y-preview-status")?;
-    let (start, end) = image.function_bounds(site).ok_or("avatar preview function missing")?;
-    let (before, after): (Vec<_>, Vec<_>) = decode_arm64(image, start, end - start)?
-        .into_iter()
-        .filter_map(|(pc, ins)| match ins {
-            Ins::Bl(target) => unwrap_arm64_call(image, pc, target).map(|real| (pc, real)),
-            _ => None,
-        })
-        .filter(|&(_, target)| !(start..end).contains(&target))
-        .partition(|&(at, _)| at < site);
-    let (Some(&(_, new)), [_, (_, from_string), setters @ ..]) = (before.last(), after.as_slice()) else {
-        return Err("avatar preview calls missing".to_owned());
-    };
-    // Avatar::new sets the ring (none) and the size index (3, 32px) with `add xA, xBase, #off; mov wB, #0x3ff; strh wB, [xA]`
-    // or `mov wB, #0x3ff; strh wB, [xBase, #off]`.
-    let new_insns = decode_arm64(image, new, 0x100)?;
-    let mut add_bases: [Option<usize>; 32] = [None; 32];
-    let mut imm_0x3ff: [bool; 32] = [false; 32];
-    let mut size = None;
-    for &(_, ins) in &new_insns {
-        match ins {
-            Ins::Add {
-                rd,
-                rn,
-                imm,
-                flags: false,
-            } if rd < 31 && rn < 29 && imm > 0 => {
-                add_bases[usize::from(rd)] = Some(imm as usize);
-                imm_0x3ff[usize::from(rd)] = false;
-            }
-            Ins::Mov { rd, imm } if rd < 31 => {
-                imm_0x3ff[usize::from(rd)] = imm == 0x3ff;
-                add_bases[usize::from(rd)] = None;
-            }
-            Ins::Store {
-                rt,
-                rn,
-                offset,
-                size: 2,
-                mode: Addressing::Offset,
-                simd: false,
-            } if rt < 31 && imm_0x3ff[usize::from(rt)] => {
-                if offset > 0 && rn < 29 {
-                    size = Some(offset as usize + 1);
-                    break;
-                }
-                if offset == 0
-                    && let Some(base_off) = add_bases[usize::from(rn)]
-                {
-                    size = Some(base_off + 1);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let size = size.ok_or("Avatar size field missing")?;
-
-    let name = b"mana_gpui::components::avatar::Avatar";
-    let mut converts: Vec<usize> = after
-        .iter()
-        .map(|&(_, target)| target)
-        .filter(|&at| {
-            decode_arm64(image, at, 0xc0).is_ok_and(|body| {
-                body.windows(2).any(|pair| {
-                    let [
-                        (_, Ins::Adrp { rd, page }),
-                        (
-                            _,
-                            Ins::Add {
-                                rn, imm, flags: false, ..
-                            },
-                        ),
-                    ] = pair
-                    else {
-                        return false;
-                    };
-                    rn == rd && *imm >= 0 && image.read(page.wrapping_add(*imm as usize), name.len()) == Some(&name[..])
-                })
-            })
-        })
-        .collect();
-    converts.sort_unstable();
-    converts.dedup();
-    let [into_any] = converts.as_slice() else {
-        return Err(format!(
-            "Avatar into AnyElement not unique ({} matches)",
-            converts.len()
-        ));
-    };
-    let into_any = *into_any;
-
-    let copied_len = |setter: usize| -> Option<usize> {
-        let insns = decode_arm64(image, setter, 0x100).ok()?;
-        let find_w2 = |code: &[(usize, Ins)]| -> Option<usize> {
-            code.windows(6).find_map(|w| {
-                let (_, Ins::Mov { rd: 2, imm }) = w[0] else {
-                    return None;
-                };
-                w[1..]
-                    .iter()
-                    .any(|&(_, ins)| matches!(ins, Ins::Bl(_) | Ins::B(_)))
-                    .then_some(imm as usize)
-            })
-        };
-        if let Some(len) = find_w2(&insns) {
-            return Some(len);
-        }
-        insns.iter().find_map(|&(_, ins)| match ins {
-            Ins::Bl(helper) | Ins::B(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| find_w2(&h)),
-            _ => None,
-        })
-    };
-    let (flag, source, avatar_len) = setters
-        .windows(2)
-        .find_map(|pair| Some((pair[0].1, pair[1].1, copied_len(pair[1].1)?)))
-        .ok_or("Avatar size missing from its source setter")?;
-    if size >= avatar_len || avatar_len > size_of::<AvatarBuffer>() {
-        return Err(format!(
-            "Avatar is 0x{avatar_len:x} bytes with its size index at 0x{size:x}, expected at most 0x{:x}",
-            size_of::<AvatarBuffer>()
-        ));
-    }
-
-    let url = crate::api::users::avatar_url_builder(image)?;
-    let one_bits = 1.0f32.to_bits() as u64;
-    let options = callers(image, url).into_iter().any(|site| {
-        let Some(start) = image.function_start(site) else {
-            return false;
-        };
-        let Ok(before) = decode_arm64(image, start, site - start) else {
-            return false;
-        };
-        let near = &before[before.len().saturating_sub(16)..];
-        // Collect instructions from `near` plus any tiny outlined helper it calls.
-        let mut flat = Vec::new();
-        for &(_, ins) in near {
-            if let Ins::Bl(helper) = ins {
-                if let Ok(h) = decode_arm64(image, helper, 0x24) {
-                    for &(_, hi) in &h {
-                        if matches!(hi, Ins::Ret | Ins::B(_)) {
-                            break;
-                        }
-                        flat.push(hi);
-                    }
-                }
-            } else {
-                flat.push(ins);
-            }
-        }
-        let mut scale_base_off = None;
-        let mut one_regs = Vec::new();
-        for &ins in &flat {
-            match ins {
-                Ins::Mov { rd, imm } if imm == one_bits => one_regs.push(rd),
-                Ins::Store {
-                    rt,
-                    rn,
-                    offset,
-                    size: 4,
-                    mode: Addressing::Offset,
-                    simd: false,
-                } if one_regs.contains(&rt) && offset >= 4 => {
-                    scale_base_off = Some((rn, offset - 4));
-                }
-                Ins::StorePair {
-                    rt2,
-                    rn,
-                    offset,
-                    size: 4,
-                    mode: Addressing::Offset,
-                    simd: false,
-                    ..
-                } if one_regs.contains(&rt2) && offset >= 0 => {
-                    scale_base_off = Some((rn, offset));
-                }
-                _ => {}
-            }
-        }
-        let Some((base, off)) = scale_base_off else {
-            return false;
-        };
-        flat.iter().any(|&ins| {
-            matches!(
-                ins,
-                Ins::Store {
-                    rn,
-                    offset,
-                    size: 2,
-                    mode: Addressing::Offset,
-                    simd: false,
-                    ..
-                } if rn == base && offset == off + 8
-            )
-        })
-    });
-    if !options {
-        return Err("avatar url options changed".to_owned());
-    }
-
-    let mut sessions: Vec<usize> = image
-        .find(b"call for an ended sign-in; using its connection")
-        .into_iter()
-        .flat_map(|string| image.lea_refs(string))
-        .filter_map(|site| image.function_start(site))
-        .collect();
-    sessions.dedup();
-    let [session] = sessions[..] else {
-        return Err(format!("session_lookup not unique ({} matches)", sessions.len()));
-    };
-    Ok(Avatars {
-        session,
-        url,
-        image: *from_string,
         image_flag: flag,
         new,
         source,
@@ -2519,25 +2095,12 @@ fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
     let [_, text, position, ..] = calls.as_slice() else {
         return Err("tooltip setters missing".to_owned());
     };
-    let text = if image.arm64 {
-        decode_arm64(image, *text, 0x40)?
-            .into_iter()
-            .find_map(|(_, ins)| match ins {
-                Ins::Add {
-                    rn: 0,
-                    imm,
-                    flags: false,
-                    ..
-                } if imm > 0 => Some(imm as usize),
-                _ => None,
-            })
-    } else {
-        let (args, _) = abi(image);
-        code(image, *text, 0x40)?
-            .iter()
-            .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == args[1])
-            .map(|ins| ins.memory_displacement64() as usize)
-    };
+    let text = flow::walk_with_output(image, *text, *text + 0x40, |insn, state| match insn.op {
+        Op::Add { src, imm, .. } if imm > 0 && state.value(src) == Value::Argument(0) => {
+            ControlFlow::Break(imm as usize)
+        }
+        _ => ControlFlow::Continue(()),
+    });
     let position = flow::walk(image, *position, *position + 0x60, |insn, state| match insn.op {
         Op::Store {
             src,
@@ -2667,97 +2230,27 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
             _ => return Err(format!("FieldState constructor not found ({} matches)", copies.len())),
         }
     };
-    let (value_at, field_size) = if image.arm64 {
-        let setter = decode_arm64(image, field_value, 0x140)?;
-        let mut value_at = None;
-        let mut field_size = None;
-        let mut sret_reg = Some(8u8);
-        let mut max_sret_end = 0usize;
-        let mut state = vec![0u8];
-        for &(_, ins) in &setter {
-            match ins {
-                Ins::MovReg { rd, rm } => {
-                    state.retain(|&r| r != rd);
-                    if state.contains(&rm) {
-                        state.push(rd);
-                    }
-                    if rm == 8 && rd < 29 {
-                        sret_reg = Some(rd);
-                    }
-                }
-                Ins::Add {
-                    rn, imm, flags: false, ..
-                }
-                | Ins::Load { rn, offset: imm, .. }
-                    if value_at.is_none() && state.contains(&rn) && imm > 0 =>
-                {
-                    value_at = Some(imm as usize)
-                }
-                Ins::Mov { rd: 2, imm } if field_size.is_none() && imm > 0 && imm < 0x1000 => {
-                    field_size = Some(imm as usize);
-                }
-                Ins::Store {
-                    rn,
-                    offset,
-                    size,
-                    mode: Addressing::Offset,
-                    ..
-                } if sret_reg == Some(rn) && offset >= 0 => {
-                    max_sret_end = max_sret_end.max(offset as usize + size as usize);
-                }
-                Ins::StorePair {
-                    rn,
-                    offset,
-                    size,
-                    mode: Addressing::Offset,
-                    ..
-                } if sret_reg == Some(rn) && offset >= 0 => {
-                    max_sret_end = max_sret_end.max(offset as usize + (size as usize) * 2);
-                }
-                Ins::Bl(helper) => {
-                    if let Ok(h) = decode_arm64(image, helper, 0x24) {
-                        for &(_, hi) in &h {
-                            match hi {
-                                Ins::Mov { rd: 2, imm } if field_size.is_none() && imm > 0 && imm < 0x1000 => {
-                                    field_size = Some(imm as usize);
-                                }
-                                Ins::Ret | Ins::B(_) => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    state.retain(|&r| r > 18);
-                }
-                Ins::Ret => break,
-                _ => {}
-            }
+    let value_at = flow::walk_with_output(image, field_value, field_value + 0x140, |insn, state| {
+        let offset = match insn.op {
+            Op::Add { src, imm, .. } if state.value(src) == Value::Argument(0) => imm,
+            Op::Load {
+                mem:
+                    ops::Mem {
+                        base: Some(base),
+                        offset,
+                        ..
+                    },
+                ..
+            } if state.value(base) == Value::Argument(0) => offset,
+            _ => return ControlFlow::Continue(()),
+        };
+        match offset > 0 {
+            true => ControlFlow::Break(offset as usize),
+            false => ControlFlow::Continue(()),
         }
-        let field_size = field_size.or_else(|| (max_sret_end > 0).then_some(max_sret_end));
-        (
-            value_at.ok_or("FieldState value field missing")?,
-            field_size.ok_or("FieldState size missing")?,
-        )
-    } else {
-        let setter = code(image, field_value, 0x110)?;
-        let value_at = setter
-            .iter()
-            .find(|ins| {
-                ins.mnemonic() == Mnemonic::Lea
-                    && !matches!(ins.memory_base(), Register::RBP | Register::RSP | Register::RIP)
-            })
-            .map(|ins| ins.memory_displacement64() as usize)
-            .ok_or("FieldState value field missing")?;
-        let field_size = setter
-            .iter()
-            .find(|ins| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && [Register::ECX, args32[2]].contains(&ins.op0_register())
-                    && ins.op1_kind() == OpKind::Immediate32
-            })
-            .map(|ins| ins.immediate32() as usize)
-            .ok_or("FieldState size missing")?;
-        (value_at, field_size)
-    };
+    })
+    .ok_or("FieldState value field missing")?;
+    let field_size = output_size(image, field_value, 0x140).ok_or("FieldState size missing")?;
     let (input_new, input_child) = match anchor(image, b"ti-helper") {
         // Discord's text input story: its three fields, the layout, TextInput::new, label,
         // description, helper, then the Div child.
@@ -2843,489 +2336,133 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
         .ok_or_else(|| "TextInput size missing".to_owned())
 }
 
+// The sticker upload form builds its description TextArea right before it names it.
+fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], String> {
+    let site = anchor(image, b"sticker-description")?;
+    let (start, end) = image.function_bounds(site).ok_or("sticker form outside a function")?;
+    let area_new = *direct_calls(image, start, site - start, false)?
+        .last()
+        .ok_or("TextArea::new missing")?;
+    if direct_calls(image, area_new, 0x40, true)? != direct_calls(image, inputs.input_new, 0x40, true)? {
+        return Err("TextArea::new does not clone a FieldState like TextInput::new".to_owned());
+    }
+    let into_any: Vec<usize> = hosted_type(image, "text_area::TextArea")?
+        .into_iter()
+        .flat_map(|name| image.lea_refs(name))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    let area_child = direct_calls(image, site, end - site, false)?
+        .into_iter()
+        .find(|&call| {
+            direct_calls(image, call, 0x40, true)
+                .is_ok_and(|calls| calls.first().is_some_and(|first| into_any.contains(first)))
+        })
+        .ok_or("TextArea Div child missing")?;
+    if text_input_size(image, area_child)? > size_of::<InputBuffer>() {
+        return Err("TextArea layout changed".to_owned());
+    }
+    Ok([area_new, area_child])
+}
+
 // Phoenix passes this string to the setter as a field's placeholder.
 fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> {
     let site = anchor(image, b"The build's app id")?;
     let setter = *direct_calls(image, site, 0x40, false)?
         .first()
         .ok_or("FieldState placeholder setter missing")?;
-    let moves_state = if image.arm64 {
-        let insns = decode_arm64(image, setter, 0x180)?;
-        let mut sret_reg = Some(8u8);
-        let mut max_sret_end = 0usize;
-        let mut copied_via_memcpy = false;
-        for &(_, ins) in &insns {
-            match ins {
-                Ins::MovReg { rd, rm: 8 } if rd < 29 => sret_reg = Some(rd),
-                Ins::Mov { rd: 2, imm } if imm as usize == inputs.field_size => {
-                    copied_via_memcpy = true;
-                    break;
-                }
-                Ins::Store {
-                    rn,
-                    offset,
-                    size,
-                    mode: Addressing::Offset,
-                    ..
-                } if sret_reg == Some(rn) && offset >= 0 => {
-                    max_sret_end = max_sret_end.max(offset as usize + size as usize);
-                }
-                Ins::StorePair {
-                    rn,
-                    offset,
-                    size,
-                    mode: Addressing::Offset,
-                    ..
-                } if sret_reg == Some(rn) && offset >= 0 => {
-                    max_sret_end = max_sret_end.max(offset as usize + (size as usize) * 2);
-                }
-                Ins::Bl(helper) => {
-                    if decode_arm64(image, helper, 0x24).is_ok_and(|h| {
-                        h.iter()
-                            .take_while(|&&(_, hi)| !matches!(hi, Ins::Ret))
-                            .any(|&(_, hi)| matches!(hi, Ins::Mov { rd: 2, imm } if imm as usize == inputs.field_size))
-                    }) {
-                        copied_via_memcpy = true;
-                        break;
-                    }
-                }
-                Ins::Ret => break,
-                _ => {}
-            }
-        }
-        copied_via_memcpy || max_sret_end == inputs.field_size
-    } else {
-        code(image, setter, 0x180)?
-            .iter()
-            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-            .any(|ins| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && [Register::ECX, abi(image).1[2]].contains(&ins.op0_register())
-                    && ins.op1_kind() == OpKind::Immediate32
-                    && ins.immediate32() as usize == inputs.field_size
-            })
-    };
+    let moves_state = output_size(image, setter, 0x180) == Some(inputs.field_size);
     match setter != inputs.field_value && moves_state {
         true => Ok(setter),
         false => Err("FieldState placeholder setter not found".to_owned()),
     }
 }
 
-fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, String> {
-    if image.arm64 {
-        return prepare_views_arm64(image, api, into_any);
-    }
-    let (args, args32) = abi(image);
-    let copy_size = |function: usize| {
-        code(image, function, 0x200)
-            .ok()?
-            .iter()
-            .find(|ins| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && [Register::ECX, args32[2]].contains(&ins.op0_register())
-                    && ins.op1_kind() == OpKind::Immediate32
-                    && ins.immediate32() < 0x10000
-            })
-            .map(|ins| ins.immediate32() as usize)
-    };
-
-    // Modal into AnyElement first copies the Modal into the element, then names its type.
-    let mut converts: Vec<(usize, usize)> = hosted_type(image, "modal::Modal")?
-        .into_iter()
-        .flat_map(|string| image.lea_refs(string))
-        .filter_map(|site| {
-            let start = image.function_start(site)?;
-            let body = code(image, start, site - start).ok()?;
-            let copy = body.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            body[..copy]
-                .iter()
-                .find(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_register() == args32[2]
-                        && ins.op1_kind() == OpKind::Immediate32
-                })
-                .map(|ins| (start, ins.immediate32() as usize))
-        })
-        .collect();
-    converts.dedup();
-    let [(modal_any, modal_size)] = converts[..] else {
-        return Err(format!("Modal into AnyElement not unique ({} matches)", converts.len()));
-    };
-
-    let mut bounds: Vec<(usize, usize)> = callers(image, modal_any)
-        .into_iter()
-        .filter_map(|site| image.function_bounds(site))
-        .collect();
-    bounds.sort_unstable();
-    bounds.dedup();
-    let mut any_callees: Vec<usize> = bounds
-        .into_iter()
-        .filter_map(|(start, end)| direct_calls(image, start, end - start, false).ok())
-        .flatten()
-        .collect();
-    any_callees.sort_unstable();
-    any_callees.dedup();
-
-    let ids: Vec<usize> = image
-        .find(b"mana-modal")
-        .into_iter()
-        .filter(|&at| image.read(at + b"mana-modal".len(), 1) != Some(b"-"))
-        .collect();
-    let news: Vec<usize> = any_callees
-        .iter()
-        .copied()
-        .filter(|&callee| {
-            code(image, callee, 0x300).is_ok_and(|body| {
-                let Some(ret) = body.iter().position(|ins| ins.mnemonic() == Mnemonic::Ret) else {
-                    return false;
-                };
-                let body = &body[..ret];
-                body.iter().all(|ins| ins.mnemonic() != Mnemonic::Call)
-                    && body.iter().any(|ins| {
-                        ins.is_ip_rel_memory_operand() && ids.contains(&(ins.ip_rel_memory_address() as usize))
-                    })
-            })
-        })
-        .collect();
-    let [modal_new] = news[..] else {
-        return Err(format!("Modal::new not unique ({} matches)", news.len()));
-    };
-
-    let mut new_bounds: Vec<(usize, usize)> = callers(image, modal_new)
-        .into_iter()
-        .filter_map(|site| image.function_bounds(site))
-        .collect();
-    new_bounds.sort_unstable();
-    new_bounds.dedup();
-    let mut callees: Vec<usize> = new_bounds
-        .iter()
-        .copied()
-        .filter_map(|(start, end)| direct_calls(image, start, end - start, false).ok())
-        .flatten()
-        .chain(any_callees)
-        .collect();
-    callees.sort_unstable();
-    callees.dedup();
-
-    // The on_close setter stores the Rc and its vtable as a pair; the vtable's
-    // call jumps to code that reads the close slot from the app API table.
-    let on_close_pair = |setter: usize| {
-        let mut lea = (Register::None, 0);
-        let mut stores = Vec::new();
-        for ins in code(image, setter, 0x200).ok()? {
-            if ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RIP {
-                lea = (ins.op0_register(), ins.memory_displacement64() as usize);
-            } else if ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_kind() == OpKind::Memory
-                && ins.op1_kind() == OpKind::Register
-                && ins.memory_base() != Register::RSP
-                && ins.memory_base() != Register::RBP
-            {
-                let vtable = if ins.op1_register() == lea.0 { lea.1 } else { 0 };
-                stores.push((ins.memory_displacement64() as usize, vtable));
-            }
-        }
-        let (field, vtable) = stores.windows(2).find_map(|pair| {
-            let [(field, _), (next, vtable)] = *pair else {
-                return None;
-            };
-            (Some(next) == field.checked_add(8) && vtable != 0).then_some((field, vtable))
-        })?;
-        let call = usize::from_le_bytes(image.read(vtable + 0x20, 8)?.try_into().ok()?);
-        let shim = code(image, call, 3).ok()?;
-        let mov = shim.first()?;
-        (mov.mnemonic() == Mnemonic::Mov && mov.op0_register() == args[1] && mov.op1_register() == args[2])
-            .then_some((field, vtable))
-    };
-    let code_section = image.code().ok_or("code section missing")?;
-    let close_from_vtable = |vtable: usize| -> Option<usize> {
-        let call = usize::from_le_bytes(image.read(vtable + 0x20, 8)?.try_into().ok()?);
-        if !(code_section.base..code_section.base + code_section.size).contains(&call) {
-            return None;
-        }
-        let close_fn = match code(image, call, 9).ok()?.as_slice() {
-            [mov, jump, ..]
-                if mov.mnemonic() == Mnemonic::Mov
-                    && mov.op0_register() == args[1]
-                    && mov.op1_register() == args[2]
-                    && jump.mnemonic() == Mnemonic::Jmp =>
-            {
-                if jump.is_ip_rel_memory_operand() {
-                    image
-                        .read(jump.ip_rel_memory_address() as usize, 8)
-                        .and_then(|slot| slot.try_into().ok())
-                        .map(usize::from_le_bytes)?
-                } else {
-                    jump.near_branch_target() as usize
-                }
-            }
-            _ => return None,
-        };
-        let body = code(image, close_fn, 0x200).ok()?;
-        let getter = body.iter().position(|ins| {
-            direct_calls(image, ins.ip() as usize, ins.len(), false).is_ok_and(|calls| calls == [api])
-        })?;
-        body[getter..]
-            .iter()
-            .find(|ins| {
-                (matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
-                    || ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == Register::RAX)
-                    && ins.memory_base() == Register::RAX
-            })
-            .map(|ins| ins.memory_displacement64() as usize)
-    };
-    let mut fields = Vec::new();
-    let mut closes = Vec::new();
-    for &setter in &callees {
-        if copy_size(setter) != Some(modal_size) {
-            continue;
-        }
-        if let Some((field, vtable)) = on_close_pair(setter) {
-            fields.push(field);
-            if let Some(slot) = close_from_vtable(vtable) {
-                closes.push(slot);
-            }
-        }
-    }
-    if closes.is_empty() {
-        let mut api_callers: Vec<usize> = callers(image, api)
-            .into_iter()
-            .filter_map(|site| image.function_start(site))
-            .collect();
-        api_callers.sort_unstable();
-        api_callers.dedup();
-        // The close helper upgrades the Workspace lease, then calls the slot with only the lease and cx.
-        for &helper in &api_callers {
-            let Ok(body) = code(image, helper, 0x140) else {
-                continue;
-            };
-            let Some(getter) = body.iter().position(|ins| {
-                direct_calls(image, ins.ip() as usize, ins.len(), false).is_ok_and(|calls| calls == [api])
-            }) else {
-                continue;
-            };
-            let after = &body[getter + 1..];
-            let Some(load) = after.iter().position(|ins| {
-                (matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
-                    || (ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_kind() == OpKind::Register
-                        && ins.op1_kind() == OpKind::Memory))
-                    && ins.memory_base() == Register::RAX
-                    && ins.memory_displacement64() >= 0x100
-            }) else {
-                continue;
-            };
-            let calls_before: Vec<usize> = body[..getter]
-                .iter()
-                .filter_map(|ins| call_target(image, ins))
-                .collect();
-            if !calls_before.iter().any(|&inner| api_callers.contains(&inner)) {
-                continue;
-            }
-            let tests_rax = after
-                .iter()
-                .take(24)
-                .any(|ins| ins.mnemonic() == Mnemonic::Test && ins.op0_register() == Register::RAX);
-            let tests_tag = after.iter().take(24).any(|ins| {
-                (ins.mnemonic() == Mnemonic::Test
-                    && ins.op0_kind() == OpKind::Register
-                    && ins.op0_register() != Register::RAX
-                    && ins.op0_register().size() == 4)
-                    || (ins.mnemonic() == Mnemonic::Cmp
-                        && ins.op0_register() != Register::RAX
-                        && ins.immediate32to64() == 0)
-            });
-            let Some(call) = after[load..]
-                .iter()
-                .position(|ins| matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp))
-                .map(|at| load + at)
-            else {
-                continue;
-            };
-            let checked = after[..load]
-                .iter()
-                .rposition(|ins| ins.is_jcc_short_or_near())
-                .map_or(0, |at| at + 1);
-            let writes = |register: Register| {
-                after[checked..call]
-                    .iter()
-                    .any(|ins| ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == register)
-            };
-            let two_arguments = after[call].op0_kind() != OpKind::NearBranch64
-                && writes(args[1])
-                && !writes(args[2])
-                && !writes(args[3]);
-            if tests_rax && tests_tag && two_arguments {
-                closes.push(after[load].memory_displacement64() as usize);
-            }
-        }
-    }
-    fields.sort_unstable();
-    fields.dedup();
-    let [on_close] = fields[..] else {
-        return Err(format!("Modal on_close field not unique ({} matches)", fields.len()));
-    };
-    closes.sort_unstable();
-    closes.dedup();
-    let [close] = closes[..] else {
-        return Err(format!("close slot not unique ({} matches)", closes.len()));
-    };
-
-    let is_modal_child = |callee: usize| -> Option<usize> {
-        if copy_size(callee) != Some(modal_size) {
-            return None;
-        }
-        let body = code(image, callee, 0x100).ok()?;
-        let ret = body
-            .iter()
-            .position(|ins| ins.mnemonic() == Mnemonic::Ret)
-            .unwrap_or(body.len());
-        let body = &body[..ret];
-        let mut call_positions = body
-            .iter()
-            .enumerate()
-            .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call);
-        let (first_at, first_ins) = call_positions.next()?;
-        let first = call_target(image, first_ins)?;
-        let calls_into_any = first == into_any
-            || code(image, first, 6).is_ok_and(|jump| {
-                jump.first()
-                    .is_some_and(|ins| ins.mnemonic() == Mnemonic::Jmp && branch_target(image, ins) == Some(into_any))
-            });
-        if !calls_into_any {
-            return None;
-        }
-        let (second_at, _) = call_positions.next()?;
-        let between = &body[first_at + 1..second_at];
-        let after_first = &body[first_at + 1..];
-        // Modal::child either calls Vec<AnyElement>::push(&mut self.children, &mut elem) out of line
-        // or inlines the push (growing self.children and scaling the index by 32 via `shl reg, 5`).
-        let passes_stack_elem = between.iter().any(|ins| {
-            ins.mnemonic() == Mnemonic::Lea
-                && ins.op0_register() == args[1]
-                && matches!(ins.memory_base(), Register::RSP | Register::RBP)
-        });
-        let inlined_push = after_first.iter().any(|ins| {
-            ins.mnemonic() == Mnemonic::Shl && ins.op1_kind() == OpKind::Immediate8 && ins.immediate8() == 5
-        });
-        if !passes_stack_elem && !inlined_push {
-            return None;
-        }
-        between
-            .iter()
-            .find(|ins| {
-                ins.mnemonic() == Mnemonic::Lea
-                    && ins.op0_register() == args[0]
-                    && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
-            })
-            .map(|ins| ins.memory_displacement64() as usize)
-    };
-    let mut children: Vec<(usize, usize)> = callees
-        .iter()
-        .copied()
-        .filter_map(|callee| is_modal_child(callee).map(|off| (callee, off)))
-        .collect();
-    children.sort_unstable();
-    children.dedup();
-    let min_off = children
-        .iter()
-        .map(|&(_, off)| off)
-        .min()
-        .ok_or("Modal child missing")?;
-    let modal_child = children
-        .iter()
-        .copied()
-        .filter(|&(_, off)| off == min_off)
-        .map(|(f, _)| f)
-        .max()
-        .ok_or("Modal child missing")?;
-
-    // Every view modal wrapper loads the open slot right before the type name.
-    let mut opens: Vec<usize> = image
-        .find(b"discord_desktop_user_settings::nav::dm_settings_upsell::DmSettingsUpsellDialog")
-        .into_iter()
-        .flat_map(|string| image.lea_refs(string))
-        .filter_map(|site| {
-            let start = image.function_start(site)?;
-            code(image, start, site - start)
-                .ok()?
-                .windows(3)
-                .rfind(|w| {
-                    w[0].mnemonic() == Mnemonic::Test
-                        && w[0].op0_register() == Register::RAX
-                        && w[1].mnemonic() == Mnemonic::Je
-                        && w[2].mnemonic() == Mnemonic::Mov
-                        && w[2].op0_kind() == OpKind::Register
-                        && w[2].memory_base() == Register::RAX
-                })
-                .map(|w| w[2].memory_displacement64() as usize)
-        })
-        .collect();
-    opens.sort_unstable();
-    opens.dedup();
-    let [open] = opens[..] else {
-        return Err(format!("view slot not unique ({} matches)", opens.len()));
-    };
-    // Server Settings upgrades its weak Workspace handle before anything else.
-    let settings = image
-        .function_start(anchor(image, b"Server Settings opened from a live app workspace")?)
-        .ok_or("Server Settings opener missing")?;
-    let upgrade = *direct_calls(image, settings, 0x100, false)?
-        .first()
-        .ok_or("upgrade missing")?;
-
-    let size_offset = locate_modal_size_offset(image, modal_size);
-    let views = Views {
-        open,
-        close,
-        upgrade,
-        unlock_shared_slow: None,
-        modal_new,
-        modal_child,
-        modal_any,
-        modal_size,
-        on_close,
-        size_offset,
-    };
-    if views.modal_size > size_of::<ModalBuffer>()
-        || views.on_close + 0x10 > views.modal_size
-        || views.size_offset.is_some_and(|off| off >= views.modal_size)
-        || open > 0x4000
-        || close > 0x4000
-    {
-        return Err("view modal layout changed".to_owned());
-    }
-    Ok(views)
-}
-
-fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Views, String> {
-    let copy_size = |function: usize| -> Option<usize> {
-        let insns = decode_arm64(image, function, 0x200).ok()?;
-        let find_w2 = |code: &[(usize, Ins)]| -> Option<usize> {
-            code.iter().find_map(|&(_, ins)| match ins {
-                Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x10000 => Some(imm as usize),
-                _ => None,
-            })
-        };
-        for &(_, ins) in &insns {
-            match ins {
-                Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x10000 => return Some(imm as usize),
-                Ins::Bl(helper) | Ins::B(helper) => {
-                    if let Ok(h) = decode_arm64(image, helper, 0x24) {
-                        let body: Vec<_> = h
-                            .into_iter()
-                            .take_while(|&(_, hi)| !matches!(hi, Ins::Ret | Ins::B(_)))
-                            .collect();
-                        if let Some(sz) = find_w2(&body) {
-                            return Some(sz);
-                        }
+fn output_size(image: &Image, function: usize, len: usize) -> Option<usize> {
+    let (mut copied, mut written) = (None, 0);
+    flow::walk_outlined(
+        image,
+        flow::Returns::ThroughOutput,
+        function,
+        function + len,
+        |insn, state| {
+            match insn.op {
+                Op::Return => return ControlFlow::Break(()),
+                Op::Call(_) if state.argument(0) == Value::Output => {
+                    if let Value::Constant(size) = state.argument(2)
+                        && (1..0x1000).contains(&size)
+                    {
+                        copied.get_or_insert(size as usize);
                     }
                 }
-                Ins::Ret => break,
+                Op::Copy { dst, count, size, .. } if state.value(dst) == Value::Output => {
+                    if let Value::Constant(count) = state.value(count)
+                        && (1..0x1000).contains(&(count * u64::from(size)))
+                    {
+                        copied.get_or_insert((count * u64::from(size)) as usize);
+                    }
+                }
+                Op::Store { pair, mem, size, .. }
+                    if mem.mode == Addressing::Offset
+                        && mem.offset >= 0
+                        && mem.base.is_some_and(|base| state.value(base) == Value::Output) =>
+                {
+                    written = written.max(mem.offset as usize + usize::from(size) * if pair.is_some() { 2 } else { 1 });
+                }
                 _ => {}
             }
-        }
-        None
+            ControlFlow::Continue(())
+        },
+    );
+    copied.or((written > 0).then_some(written))
+}
+
+fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, String> {
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("view modals"))?;
+    let args = flow::argument_registers(abi);
+    // The calls the code in `[start, end)` makes, with the first three arguments each passes. A call into a
+    // machine-outlined run is the call the run makes, at the site of the run, and a `rep movs` is a copy of its byte
+    // count.
+    let calls = |start: usize, end: usize| {
+        let (mut found, mut pending, mut next, mut site) = (Vec::new(), None, start, start);
+        flow::walk_outlined::<()>(image, flow::Returns::InRegister, start, end, |insn, state| {
+            let outer = insn.at == next;
+            if let Some(call) = pending.take()
+                && outer
+            {
+                found.push(call);
+            }
+            if outer {
+                (next, site) = (insn.next(), insn.at);
+            }
+            let passed = [state.argument(0), state.argument(1), state.argument(2)];
+            match insn.op {
+                Op::Call(_) if outer => {
+                    let callee = direct_calls(image, insn.at, insn.len, false)
+                        .ok()
+                        .and_then(|calls| calls.first().copied());
+                    pending = Some((insn.at, callee, passed));
+                }
+                Op::Call(ops::Target::Direct(callee)) => found.push((site, Some(callee), passed)),
+                Op::Copy { dst, src, count, size } => {
+                    if let Value::Constant(count) = state.value(count) {
+                        let bytes = Value::Constant(count.saturating_mul(u64::from(size)));
+                        found.push((site, None, [state.value(dst), state.value(src), bytes]));
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        found.extend(pending);
+        found
+    };
+    let copy_size = |function: usize| {
+        calls(function, function + 0x200)
+            .into_iter()
+            .find_map(|(_, _, passed)| match passed[2] {
+                Value::Constant(size) if size > 0 && size < 0x10000 => Some(size as usize),
+                _ => None,
+            })
     };
 
     // Modal into AnyElement first copies the Modal into the element, then names its type.
@@ -3334,26 +2471,16 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
         .flat_map(|string| image.lea_refs(string))
         .filter_map(|site| {
             let start = image.function_start(site)?;
-            let body = decode_arm64(image, start, site - start).ok()?;
-            if body
+            if ops::code(image, start, site)
                 .iter()
-                .any(|&(_, ins)| matches!(ins, Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. }))
+                .any(|insn| matches!(insn.op, Op::Branch(_)))
             {
                 return None;
             }
-            let size = body.iter().find_map(|&(_, ins)| match ins {
-                Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x10000 => Some(imm as usize),
-                Ins::Bl(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| {
-                    h.into_iter()
-                        .take_while(|&(_, hi)| !matches!(hi, Ins::Ret | Ins::B(_)))
-                        .find_map(|(_, hi)| match hi {
-                            Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x10000 => Some(imm as usize),
-                            _ => None,
-                        })
-                }),
+            match calls(start, site).first()?.2[2] {
+                Value::Constant(size) if size > 0 && size < 0x10000 => Some((start, size as usize)),
                 _ => None,
-            })?;
-            Some((start, size))
+            }
         })
         .collect();
     converts.sort_unstable();
@@ -3386,29 +2513,14 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
         .iter()
         .copied()
         .filter(|&callee| {
-            decode_arm64(image, callee, 0x300).is_ok_and(|body| {
-                let Some(ret) = body.iter().position(|&(_, ins)| matches!(ins, Ins::Ret)) else {
-                    return false;
-                };
-                let body = &body[..ret];
-                if body.iter().any(|&(_, ins)| matches!(ins, Ins::Bl(_))) {
-                    return false;
-                }
-                body.windows(2).any(|w| {
-                    matches!(
-                        (w[0].1, w[1].1),
-                        (
-                            Ins::Adrp { rd, page },
-                            Ins::Add {
-                                rn,
-                                imm,
-                                flags: false,
-                                ..
-                            }
-                        ) if rn == rd && imm >= 0 && ids.contains(&page.wrapping_add(imm as usize))
-                    )
-                })
-            })
+            let body = ops::code(image, callee, callee + 0x300);
+            let Some(ret) = body.iter().position(|insn| matches!(insn.op, Op::Return)) else {
+                return false;
+            };
+            !body[..ret].iter().any(|insn| matches!(insn.op, Op::Call(_)))
+                && flow::references(image, callee, body[ret].at)
+                    .iter()
+                    .any(|(_, to)| ids.contains(to))
         })
         .collect();
     news.sort_unstable();
@@ -3433,110 +2545,77 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
     callees.sort_unstable();
     callees.dedup();
 
-    // The on_close setter stores the Rc and its vtable as a pair; the vtable's
-    // call jumps to code that reads the close slot from the app API table.
+    // The on_close setter stores the Rc and its vtable as a pair; the vtable's call moves cx into the second
+    // argument and jumps to code that reads the close slot from the app API table.
     let code_section = image.code().ok_or("code section missing")?;
-    let on_close_pair = |setter: usize| -> Option<(usize, usize)> {
-        let setter_insns = decode_arm64(image, setter, 0x180).ok()?;
-        let mut lea: Option<(u8, usize)> = None;
-        let mut stores: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < setter_insns.len() {
-            let (_, ins) = setter_insns[i];
-            match ins {
-                Ins::Adrp { rd, page } => {
-                    if let Some(&(
-                        _,
-                        Ins::Add {
-                            rd: rd2,
-                            rn,
-                            imm,
-                            flags: false,
-                        },
-                    )) = setter_insns.get(i + 1)
-                        && rn == rd
-                        && imm >= 0
-                    {
-                        lea = Some((rd2, page.wrapping_add(imm as usize)));
-                        i += 2;
-                        continue;
-                    }
-                }
-                Ins::Store {
-                    rt,
-                    rn,
-                    offset,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                } if rn < 29 && offset > 0 => {
-                    let vtable = lea.filter(|&(r, _)| r == rt).map_or(0, |(_, addr)| addr);
-                    stores.push((offset as usize, vtable));
-                }
-                Ins::Bl(helper) => {
-                    if let Ok(h) = decode_arm64(image, helper, 0x24) {
-                        for &(_, hi) in &h {
-                            match hi {
-                                Ins::Store {
-                                    rt,
-                                    rn,
-                                    offset,
-                                    size: 8,
-                                    mode: Addressing::Offset,
-                                    simd: false,
-                                } if rn < 29 && offset > 0 => {
-                                    let vtable = lea.filter(|&(r, _)| r == rt).map_or(0, |(_, addr)| addr);
-                                    stores.push((offset as usize, vtable));
-                                }
-                                Ins::Ret | Ins::B(_) => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let (field, vtable) = stores.iter().find_map(|&(at, _)| {
-            stores
-                .iter()
-                .find(|&&(next, vtable)| Some(next) == at.checked_add(8) && vtable != 0)
-                .map(|&(_, vtable)| (at, vtable))
-        })?;
+    let close_fn = |vtable: usize| {
         let call = usize::from_le_bytes(image.read(vtable + 0x20, 8)?.try_into().ok()?);
         if !(code_section.base..code_section.base + code_section.size).contains(&call) {
             return None;
         }
-        let shim = decode_arm64(image, call, 8).ok()?;
-        matches!(shim.as_slice(), [(_, Ins::MovReg { rd: 1, rm: 2 }), (_, Ins::B(_))]).then_some((field, vtable))
-    };
-    let close_from_vtable = |vtable: usize| -> Option<usize> {
-        let call = usize::from_le_bytes(image.read(vtable + 0x20, 8)?.try_into().ok()?);
-        if !(code_section.base..code_section.base + code_section.size).contains(&call) {
-            return None;
-        }
-        let close_fn = match decode_arm64(image, call, 8).ok()?.as_slice() {
-            [(_, Ins::MovReg { rd: 1, rm: 2 }), (_, Ins::B(target))] => *target,
-            _ => return None,
-        };
-        let close_code = decode_arm64(image, close_fn, 0x200).ok()?;
-        let getter = close_code.iter().position(
-            |&(pc, ins)| matches!(ins, Ins::Bl(target) if unwrap_arm64_call(image, pc, target) == Some(api)),
-        )?;
-        close_code[getter..].iter().find_map(|&(_, ins)| match ins {
-            Ins::Load {
-                rn: 0,
-                offset,
-                size: 8,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            } if offset > 0 => Some(offset as usize),
+        match ops::code(image, call, call + 0x10).as_slice() {
+            [
+                ops::Insn {
+                    op: Op::Move { dst, src },
+                    ..
+                },
+                ops::Insn {
+                    op: Op::Jump(target), ..
+                },
+                ..,
+            ] if *dst == args[1] && *src == args[2] => match *target {
+                ops::Target::Direct(at) => Some(at),
+                ops::Target::Slot(slot) => image.slot(slot, Slots::Unchecked),
+                _ => None,
+            },
             _ => None,
+        }
+    };
+    let on_close_pair = |setter: usize| {
+        let mut stores = Vec::new();
+        flow::walk_outlined::<()>(
+            image,
+            flow::Returns::InRegister,
+            setter,
+            setter + 0x200,
+            |insn, state| {
+                if let Op::Store { src, mem, size: 8, .. } = insn.op
+                    && mem.accessed() > 0
+                    && !matches!(state.address(mem, 0), Value::Stack(_) | Value::Unknown)
+                {
+                    stores.push((
+                        mem.accessed() as usize,
+                        state.address(mem, 0),
+                        state.address(mem, -8),
+                        state.operand(src),
+                    ));
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        stores.iter().find_map(|&(field, at, _, _)| {
+            stores.iter().find_map(|&(_, _, before, value)| match value {
+                Value::Address(vtable) if before == at && close_fn(vtable).is_some() => Some((field, vtable)),
+                _ => None,
+            })
         })
     };
-
+    let returned_slot = |start: usize, end: usize, from: usize| {
+        flow::walk_outlined(image, flow::Returns::InRegister, start, end, |insn, state| {
+            if let Some(mem) = insn.mem
+                && let Value::Loaded {
+                    from: Holder::Returned(Some(table)),
+                    offset,
+                    ..
+                } = state.load(mem, 0, 8)
+                && table == api
+                && offset as usize >= from
+            {
+                return ControlFlow::Break((insn.at, offset as usize));
+            }
+            ControlFlow::Continue(())
+        })
+    };
     let mut fields = Vec::new();
     let mut closes = Vec::new();
     for &setter in &callees {
@@ -3545,7 +2624,7 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
         }
         if let Some((field, vtable)) = on_close_pair(setter) {
             fields.push(field);
-            if let Some(slot) = close_from_vtable(vtable) {
+            if let Some((_, slot)) = close_fn(vtable).and_then(|close| returned_slot(close, close + 0x200, 1)) {
                 closes.push(slot);
             }
         }
@@ -3557,72 +2636,62 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
             .collect();
         api_callers.sort_unstable();
         api_callers.dedup();
-        // The close helper upgrades the Workspace lease, then calls the slot with only the lease and cx.
+        // The close helper upgrades the Workspace lease, checks it and the app API table, then calls the slot with
+        // only the lease and cx.
         for &helper in &api_callers {
-            let Ok(body) = decode_arm64(image, helper, 0x140) else {
+            let end = helper + 0x140;
+            let made = calls(helper, end);
+            let Some(getter) = made.iter().position(|&(_, callee, _)| callee == Some(api)) else {
                 continue;
             };
-            let Some(getter) = body.iter().position(
-                |&(pc, ins)| matches!(ins, Ins::Bl(target) if unwrap_arm64_call(image, pc, target) == Some(api)),
-            ) else {
-                continue;
-            };
-            let after = &body[getter + 1..];
-            let Some((load, slot, register)) =
-                after.iter().take(16).enumerate().find_map(|(at, &(_, ins))| match ins {
-                    Ins::Load {
-                        rt,
-                        rn: 0,
-                        offset,
-                        size: 8,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    } if offset >= 0x100 => Some((at, offset as usize, rt)),
-                    _ => None,
-                })
-            else {
-                continue;
-            };
-            let calls_before = body[..getter].iter().any(|&(pc, ins)| {
-                matches!(ins, Ins::Bl(target) if api_callers.contains(&unwrap_arm64_call(image, pc, target).unwrap_or(target)))
-            });
-            if !calls_before {
+            if !made[..getter]
+                .iter()
+                .any(|&(_, callee, _)| callee.is_some_and(|inner| api_callers.contains(&inner)))
+            {
                 continue;
             }
-            let tests_x0 = after
-                .iter()
-                .take(16)
-                .any(|&(_, ins)| matches!(ins, Ins::Cbz { rt: 0, .. }));
-            let tests_tag = after
-                .iter()
-                .take(16)
-                .any(|&(_, ins)| matches!(ins, Ins::Cbz { rt, .. } | Ins::Tbz { rt, .. } if rt != 0));
-            let Some(call) = after[load..]
-                .iter()
-                .position(|&(_, ins)| matches!(ins, Ins::Blr(target) if target == register))
-                .map(|at| load + at)
-            else {
+            let after = made[getter].0;
+            let Some((load, slot)) = returned_slot(after, end, 0x100) else {
                 continue;
             };
-            let checked = after[..load]
-                .iter()
-                .rposition(|&(_, ins)| matches!(ins, Ins::Cbz { .. } | Ins::Tbz { .. } | Ins::BCond { .. }))
-                .map_or(0, |at| at + 1);
-            let writes = |register: u8| {
-                after[checked..call].iter().any(|&(pc, _)| {
-                    image.read(pc, 4).is_some_and(|word| {
-                        crate::utils::arm64::writes_gpr(
-                            u32::from_le_bytes([word[0], word[1], word[2], word[3]]),
-                            register,
-                        )
-                    })
-                })
-            };
-            let passes_cx = after[checked..call].iter().any(|&(_, ins)| {
-                matches!(ins, Ins::MovReg { rd: 1, rm }
-                    if body[..getter].iter().any(|&(_, saved)| saved == Ins::MovReg { rd: rm, rm: 1 }))
+            let (mut tests, mut checked, mut found) = (0, after, None);
+            flow::walk(image, helper, end, |insn, state| {
+                if insn.at <= after {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(test) = state.test(insn) {
+                    tests |= if test.lhs == Value::Returned(Some(api)) { 1 } else { 2 };
+                    if insn.at < load {
+                        checked = insn.at;
+                    }
+                }
+                if let Op::Call(target) | Op::Jump(target) = insn.op
+                    && insn.at >= load
+                {
+                    let through = match target {
+                        ops::Target::Register(reg) => state.value(reg),
+                        ops::Target::Memory(mem) => state.load(mem, 0, 8),
+                        _ => Value::Unknown,
+                    };
+                    found = Some((insn.at, [through, state.value(ops::Reg(0))], state.argument(1)));
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
             });
-            if tests_x0 && tests_tag && passes_cx && !writes(2) && !writes(3) {
+            let Some((call, through, cx)) = found else {
+                continue;
+            };
+            let writes = ops::code(image, checked, call)
+                .iter()
+                .skip(1)
+                .fold(0, |writes, insn| writes | insn.writes);
+            // A Windows guard dispatch takes the target in rax.
+            let slot_called = through.contains(&Value::Loaded {
+                from: Holder::Returned(Some(api)),
+                offset: slot as i64,
+                size: 8,
+            });
+            if tests == 3 && slot_called && cx == Value::Argument(1) && writes & (args[2].bit() | args[3].bit()) == 0 {
                 closes.push(slot);
             }
         }
@@ -3638,71 +2707,57 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
         return Err(format!("close slot not unique ({} matches)", closes.len()));
     };
 
+    // Modal::child converts the child into an AnyElement and pushes it onto the children: through a call that
+    // takes the children and the element on the stack, or inlined, scaling the index by the 32-byte element.
     let is_modal_child = |callee: usize| -> Option<usize> {
         if copy_size(callee) != Some(modal_size) {
             return None;
         }
-        let body = decode_arm64(image, callee, 0x140).ok()?;
-        let ret = body
+        let code = ops::code(image, callee, callee + 0x140);
+        let ret = code
             .iter()
-            .position(|&(_, ins)| matches!(ins, Ins::Ret))
-            .unwrap_or(body.len());
-        let body = &body[..ret];
-        let mut call_positions = body.iter().enumerate().filter_map(|(idx, &(pc, ins))| match ins {
-            Ins::Bl(target) => Some((idx, unwrap_arm64_call(image, pc, target).unwrap_or(target))),
-            _ => None,
-        });
-        let (first_at, first) = call_positions.next()?;
+            .position(|insn| matches!(insn.op, Op::Return))
+            .map_or(callee + 0x140, |at| code[at].at);
+        let made: Vec<_> = calls(callee, ret)
+            .into_iter()
+            .filter(|&(_, callee, _)| callee.is_some())
+            .collect();
+        let [(first_at, Some(first), _), (_, _, passed), ..] = made[..] else {
+            return None;
+        };
         let calls_into_any = first == into_any
-            || decode_arm64(image, first, 4)
-                .is_ok_and(|jump| matches!(jump.first(), Some(&(_, Ins::B(dest))) if dest == into_any));
+            || ops::code(image, first, first + 0x10)
+                .first()
+                .is_some_and(|insn| match insn.op {
+                    Op::Jump(ops::Target::Direct(to)) => to == into_any,
+                    Op::Jump(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode) == Some(into_any),
+                    _ => false,
+                });
         if !calls_into_any {
             return None;
         }
-        let (second_at, _) = call_positions.next()?;
-        let between = &body[first_at + 1..second_at];
-        let after_first = &body[first_at + 1..];
-        let passes_stack_elem = between.iter().any(|&(_, ins)| {
-            matches!(
-                ins,
-                Ins::Add {
-                    rd: 1,
-                    rn: 31,
-                    flags: false,
-                    ..
-                } | Ins::MovReg { rd: 1, rm: 31 }
-            )
-        });
-        let inlined_push = after_first.iter().any(|&(_, ins)| {
-            matches!(
-                ins,
-                Ins::StorePair {
-                    size: 16,
-                    simd: true,
-                    ..
-                }
-            )
+        let passes_stack_elem = matches!(passed[1], Value::Stack(_));
+        let inlined_push = code.iter().any(|insn| {
+            insn.at > first_at
+                && insn.at < ret
+                && matches!(
+                    insn.op,
+                    Op::ShiftLeft { by: 5, .. }
+                        | Op::Store {
+                            src: Operand::Reg(ops::Reg(32..)),
+                            pair: Some(_),
+                            size: 16,
+                            ..
+                        }
+                )
         });
         if !passes_stack_elem && !inlined_push {
             return None;
         }
-        between.iter().find_map(|&(_, ins)| match ins {
-            Ins::Add {
-                rd: 0,
-                rn,
-                imm,
-                flags: false,
-            } if rn < 29 && imm > 0 => Some(imm as usize),
-            Ins::Load {
-                rn: 0,
-                offset,
-                size: 8,
-                mode: Addressing::PreIndex,
-                simd: false,
-                ..
-            } if offset > 0 => Some(offset as usize),
+        match passed[0] {
+            Value::Offset { offset, .. } if offset > 0 => Some(offset as usize),
             _ => None,
-        })
+        }
     };
     let mut children: Vec<(usize, usize)> = callees
         .iter()
@@ -3724,7 +2779,8 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
         .max()
         .ok_or("Modal child missing")?;
 
-    // Every view modal wrapper loads the open slot right before the type name.
+    // Every view modal wrapper loads the open slot from the app API table right after checking it, before the
+    // type name.
     let find_open_slots = |type_name: &[u8]| -> Vec<usize> {
         let mut opens: Vec<usize> = image
             .find(type_name)
@@ -3732,35 +2788,25 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
             .flat_map(|string| image.lea_refs(string))
             .filter_map(|site| {
                 let start = image.function_start(site)?;
-                decode_arm64(image, start, site - start)
-                    .ok()?
-                    .windows(2)
-                    .rev()
-                    .find_map(|w| {
-                        let [
-                            (
-                                _,
-                                Ins::Cbz {
-                                    rt: 0, nonzero: false, ..
-                                },
-                            ),
-                            (
-                                _,
-                                Ins::Load {
-                                    rn: 0,
-                                    offset,
-                                    size: 8,
-                                    mode: Addressing::Offset,
-                                    simd: false,
-                                    ..
-                                },
-                            ),
-                        ] = w
-                        else {
-                            return None;
-                        };
-                        (*offset > 0).then_some(*offset as usize)
-                    })
+                let (mut checked, mut last) = (None, None);
+                flow::walk::<()>(image, start, site, |insn, state| {
+                    if let Some(table) = checked.take()
+                        && let Op::Load { mem, size: 8, .. } = insn.op
+                        && let Value::Loaded { from, offset, size: 8 } = state.load(mem, 0, 8)
+                        && from == table
+                        && offset > 0
+                    {
+                        last = Some(offset as usize);
+                    }
+                    if let Some(test) = state.test(insn)
+                        && let Value::Returned(callee) = test.lhs
+                        && test.rhs == Value::Constant(0)
+                    {
+                        checked = Some(Holder::Returned(callee));
+                    }
+                    ControlFlow::Continue(())
+                });
+                last
             })
             .collect();
         opens.sort_unstable();
@@ -3774,7 +2820,7 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
     let [open] = opens[..] else {
         return Err(format!("view slot not unique ({} matches)", opens.len()));
     };
-
+    // Server Settings upgrades its weak Workspace handle before anything else.
     let settings = image
         .function_start(anchor(image, b"Server Settings opened from a live app workspace")?)
         .ok_or("Server Settings opener missing")?;
@@ -3783,7 +2829,10 @@ fn prepare_views_arm64(image: &Image, api: usize, into_any: usize) -> Result<Vie
         .ok_or("upgrade missing")?;
 
     let size_offset = locate_modal_size_offset(image, modal_size);
-    let unlock_shared_slow = locate_unlock_shared_slow_arm64(image, upgrade);
+    let unlock_shared_slow = image
+        .arm64
+        .then(|| locate_unlock_shared_slow_arm64(image, upgrade))
+        .flatten();
     let views = Views {
         open,
         close,
@@ -3938,456 +2987,168 @@ fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, Str
 }
 
 fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
-    if image.arm64 {
-        return modals_arm64(image, settings_section);
-    }
-    let (args, args32) = abi(image);
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("settings section"))?;
+    let output = flow::output_register(abi);
+    let resolved = |insn: &ops::Insn| {
+        direct_calls(image, insn.at, insn.len, false)
+            .ok()
+            .and_then(|calls| calls.first().copied())
+            .or(match insn.op {
+                Op::Call(ops::Target::Direct(at)) => Some(at),
+                _ => None,
+            })
+    };
     // The settings section reads its user view entity, clones the view's
     // workspace handle and updates that view through update_entity.
     let (start, end) = image
         .function_bounds(settings_section)
         .ok_or("settings section has no unwind info")?;
-    let section = code(image, start, end - start)?;
-    let calls: Vec<(usize, usize)> = section
+    let calls: Vec<usize> = ops::code(image, start, end)
         .iter()
-        .enumerate()
-        .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call)
-        .filter_map(|(at, ins)| {
-            Some((
-                at,
-                *direct_calls(image, ins.ip() as usize, ins.len(), false).ok()?.first()?,
-            ))
-        })
+        .filter(|insn| matches!(insn.op, Op::Call(_)))
+        .filter_map(|insn| direct_calls(image, insn.at, insn.len, false).ok()?.first().copied())
         .collect();
-    let add = |ins: &Instruction| match ins.mnemonic() {
-        Mnemonic::Add if ins.op0_register() == args[1] && ins.op1_kind() == OpKind::Immediate32to64 => {
-            Some(ins.immediate32to64() as usize)
-        }
-        Mnemonic::Lea if ins.memory_base() == args[1] && ins.memory_index() == Register::None => {
-            Some(ins.memory_displacement64() as usize)
-        }
-        _ => None,
-    };
     let settings = calls
         .iter()
-        .find_map(|&(_, target)| {
-            let body = code(image, target, 0x60).ok()?;
-            let offset = body.iter().find_map(add)?;
-            body.iter()
-                .any(|ins| {
-                    ins.mnemonic() == Mnemonic::Cmp
-                        && ins.op0_kind() == OpKind::Memory
-                        && ins.memory_displacement64() as usize == offset
-                        && ins.op1_kind() == OpKind::Immediate8to32
-                        && ins.immediate8to32() == 0
-                })
-                .then_some(offset)
+        .find_map(|&target| {
+            let (mut tested, mut formed) = (Vec::new(), Vec::new());
+            flow::walk_with_output::<()>(image, target, target + 0x60, |insn, state| {
+                if let Some(test) = state.test(insn)
+                    && let Value::Loaded {
+                        from: Holder::Argument(0),
+                        offset,
+                        size: 4,
+                    } = test.lhs
+                    && test.rhs == Value::Constant(0)
+                {
+                    tested.push(offset);
+                }
+                if let Op::Add { src, imm, .. } = insn.op
+                    && imm > 0
+                    && state.value(src) == Value::Argument(0)
+                {
+                    formed.push(imm);
+                }
+                ControlFlow::Continue(())
+            });
+            tested
+                .into_iter()
+                .find(|offset| formed.contains(offset))
+                .map(|offset| offset as usize)
         })
         .ok_or("settings user view field missing")?;
+    let lookup = |read: usize| {
+        if image.arm64 {
+            entity_lookup_arm64(image, read)
+        } else {
+            entity_lookup(image, read, super::locate::abi(image).0)
+        }
+    };
+    // Either a thunk that offsets the view and jumps to WeakEntity::clone, or the clone inlined at that offset: it
+    // reads the id words and the weak pointer, skips a dangling one and stores it in the handle it returns.
     let (read, workspace) = calls
         .windows(2)
         .find_map(|pair| {
-            // Either a thunk that offsets the view and jumps to WeakEntity::clone, or the clone inlined at that offset.
-            let body = code(image, pair[1].1, 0x40).ok()?;
-            match body.as_slice() {
-                [offset, jump, ..] if jump.mnemonic() == Mnemonic::Jmp => Some((pair[0].1, add(offset)?)),
-                [id, ..]
-                    if id.mnemonic() == Mnemonic::Mov
-                        && id.op1_kind() == OpKind::Memory
-                        && id.memory_base() == args[1]
-                        && id.memory_size() == MemorySize::UInt32
-                        && body
-                            .iter()
-                            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-                            .any(|ins| ins.has_lock_prefix() && ins.mnemonic() == Mnemonic::Inc) =>
-                {
-                    Some((pair[0].1, id.memory_displacement64() as usize))
+            let (mut index, mut field, mut thunk, mut checked, mut stored) = (0, None, false, false, false);
+            flow::walk_with_output(image, pair[1], pair[1] + 0x40, |insn, state| {
+                index += 1;
+                let weak = field.map(|field| Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset: field + 8,
+                    size: 8,
+                });
+                if let Some(test) = state.test(insn) {
+                    checked |= weak == Some(test.lhs) && test.rhs == Value::Constant(u64::MAX);
                 }
-                _ => None,
-            }
+                match insn.op {
+                    Op::Add { src, imm, .. } if index == 1 && imm > 0 && state.value(src) == Value::Argument(0) => {
+                        (field, thunk) = (Some(imm), true);
+                    }
+                    Op::Load { mem, size: 4, .. } if index == 1 => match state.load(mem, 0, 4) {
+                        Value::Loaded {
+                            from: Holder::Argument(0),
+                            offset,
+                            size: 4,
+                        } if offset > 0 => field = Some(offset),
+                        _ => return ControlFlow::Break(None),
+                    },
+                    _ if index == 1 => return ControlFlow::Break(None),
+                    Op::Jump(_) if thunk => {
+                        let view = field.map(|offset| Value::Offset {
+                            from: Holder::Argument(0),
+                            offset,
+                        });
+                        let passed = flow::argument_registers(abi)
+                            .iter()
+                            .any(|&reg| Some(state.value(reg)) == view);
+                        return ControlFlow::Break(
+                            (index == 2 && passed && state.value(output) == Value::Output).then_some(()),
+                        );
+                    }
+                    _ if thunk => return ControlFlow::Break(None),
+                    Op::Store { src, mem, size: 8, .. } => {
+                        stored |= weak == Some(state.operand(src))
+                            && state.address(mem, 0)
+                                == Value::Offset {
+                                    from: Holder::Output,
+                                    offset: 8,
+                                };
+                    }
+                    Op::Return => return ControlFlow::Break((checked && stored).then_some(())),
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            })
+            .flatten()?;
+            let field = field? as usize;
+            (!thunk || lookup(pair[0]).is_ok()).then_some((pair[0], field))
         })
         .ok_or("settings workspace handle missing")?;
-    let entity = entity_lookup(image, read, args).map(|lookup| EntityRead {
+    let entity = lookup(read).map(|lookup| EntityRead {
         read,
         workspace,
         lookup,
     });
-    let mut updates: Vec<usize> = calls
-        .iter()
-        .filter(|&&(at, _)| {
-            let moves = section[..at]
-                .iter()
-                .rev()
-                .take_while(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_kind() == OpKind::Register
-                        && (ins.op1_kind() == OpKind::Register
-                            || (ins.op1_kind() == OpKind::Memory
-                                && matches!(ins.memory_base(), Register::RSP | Register::RBP)))
-                        && ins.op0_register() != args[3]
-                })
-                .count();
-            section[..at - moves].windows(2).last().is_some_and(|pair| {
-                pair[0].mnemonic() == Mnemonic::Push
-                    && pair[1].mnemonic() == Mnemonic::Pop
-                    && pair[1].op0_register() == args[3]
-            })
-        })
-        .map(|&(_, target)| target)
-        .collect();
+    // update_entity takes the view's type name and its length, and a vtable.
+    let updating = |function: usize, end: usize, name: Option<&[u8]>| {
+        let mut found = Vec::new();
+        flow::walk_outlined::<()>(image, flow::Returns::InRegister, function, end, |insn, state| {
+            if matches!(insn.op, Op::Call(_))
+                && let (Value::Address(at), Value::Constant(len)) = (state.argument(2), state.argument(3))
+                && match name {
+                    Some(name) => len as usize == name.len() && image.read(at, name.len()) == Some(name),
+                    None => (16..=128).contains(&len) && matches!(state.argument(5), Value::Address(_)),
+                }
+            {
+                found.extend(resolved(insn));
+            }
+            ControlFlow::Continue(())
+        });
+        found
+    };
+    let mut updates = updating(start, end, None);
     // Newer builds update the view outside the section, so take the calls that pass its type name and length.
     if updates.is_empty() {
         let name = b"discord_desktop_app_api::nav::settings::user::view::UserSettings";
-        updates = image
+        let mut functions: Vec<(usize, usize)> = image
             .find(name)
             .into_iter()
             .flat_map(|at| image.lea_refs(at))
-            .filter_map(|site| {
-                let code = code(image, site, 0x20).ok()?;
-                let [lea, rest @ ..] = code.as_slice() else {
-                    return None;
-                };
-                let call = rest.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-                let length = rest[..call].iter().any(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_register() == args32[3]
-                        && ins.op1_kind() == OpKind::Immediate32
-                        && ins.immediate32() as usize == name.len()
-                });
-                (lea.op0_register() == args[2] && length).then_some(())?;
-                direct_calls(image, rest[call].ip() as usize, rest[call].len(), false)
-                    .ok()?
-                    .first()
-                    .copied()
-            })
+            .filter_map(|site| image.function_bounds(site))
+            .collect();
+        functions.sort_unstable();
+        functions.dedup();
+        updates = functions
+            .into_iter()
+            .flat_map(|(start, end)| updating(start, end, Some(&name[..])))
             .collect();
         // A few go through a wrapper that forwards to it, so keep the callee most of them use.
         let count = |target: &usize| updates.iter().filter(|other| *other == target).count();
         let most = updates.iter().map(count).max().unwrap_or(0);
         let mut common: Vec<usize> = updates.iter().copied().filter(|target| count(target) == most).collect();
+        common.sort_unstable();
         common.dedup();
         updates = common;
-    }
-    let update = match updates.as_slice() {
-        [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
-        _ => return Err("settings update_entity not unique".to_owned()),
-    };
-
-    // Reset Voice and Video Settings and other confirm dialogs build a confirm
-    // body, then hand it to the app API's confirm modal slot from a wrapper.
-    let resets: Vec<usize> = image
-        .find(b"RESET_VOICE_AND_VIDEO_SETTINGS")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .chain(
-            [
-                &b"RESET_VOICE_SETTINGS_BODY"[..],
-                b"SWITCH_SUBSYSTEM_BODY",
-                b"USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
-                b"E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
-            ]
-            .into_iter()
-            .flat_map(|body_key| {
-                image
-                    .find(body_key)
-                    .into_iter()
-                    .flat_map(|at| image.pointer_refs(at))
-                    .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
-                    .flat_map(|record| image.lea_refs(record))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .collect();
-    let walked: Vec<(usize, usize, usize, usize, usize)> = resets
-        .into_iter()
-        .filter_map(|reset| {
-            // The opener that calls the builder and then the wrapper may be inlined into the dialog.
-            let calls = direct_calls(image, reset, 0x100, false).ok()?;
-            let openers = calls
-                .iter()
-                .filter_map(|&opener| direct_calls(image, opener, 0x80, false).ok());
-            [calls.clone()].into_iter().chain(openers).find_map(|calls| {
-                calls.windows(2).find_map(|pair| {
-                    let [builder, wrapper] = pair else {
-                        return None;
-                    };
-                    let wrapper_code = code(image, *wrapper, 0x80).ok()?;
-                    let at = wrapper_code.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-                    let api = direct_calls(image, wrapper_code[at].ip() as usize, wrapper_code[at].len(), false)
-                        .ok()?
-                        .pop()?;
-                    let rest = &wrapper_code[at + 1..];
-                    let confirm = rest
-                        .iter()
-                        .find(|ins| {
-                            ins.mnemonic() == Mnemonic::Mov
-                                && ins.op1_kind() == OpKind::Memory
-                                && ins.memory_base() == Register::RAX
-                        })?
-                        .memory_displacement64() as usize;
-                    let body = rest
-                        .windows(2)
-                        .find_map(|pair| match (pair[0].mnemonic(), pair[1].mnemonic()) {
-                            (Mnemonic::Push, Mnemonic::Pop) if pair[1].op0_register() == Register::RCX => {
-                                Some(pair[0].immediate8to64() as usize)
-                            }
-                            (Mnemonic::Mov, _)
-                                if [Register::ECX, args32[2]].contains(&pair[0].op0_register())
-                                    && pair[0].op1_kind() == OpKind::Immediate32 =>
-                            {
-                                Some(pair[0].immediate32() as usize)
-                            }
-                            _ => None,
-                        })?;
-                    Some((*builder, *wrapper, api, confirm, body))
-                })
-            })
-        })
-        .collect();
-    let [(builder, wrapper, api, confirm, body), ..] = walked[..] else {
-        return Err("confirm modal API missing".to_owned());
-    };
-    if walked.iter().any(|&(other, _, other_api, other_confirm, other_body)| {
-        (other, other_api, other_confirm, other_body) != (builder, api, confirm, body)
-    }) {
-        return Err("confirm dialogs disagree on the confirm modal API".to_owned());
-    }
-    if body > 0x100 || confirm > 0x4000 {
-        return Err("confirm modal API layout changed".to_owned());
-    }
-    Ok(Modals {
-        settings,
-        entity,
-        update,
-        api,
-        confirm,
-        builder,
-        wrapper,
-        body,
-    })
-}
-
-fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String> {
-    let (start, end) = image
-        .function_bounds(settings_section)
-        .ok_or("settings section has no bounds")?;
-    let section = decode_arm64(image, start, end - start)?;
-    let calls: Vec<(usize, usize)> = section
-        .iter()
-        .enumerate()
-        .filter_map(|(at, &(pc, ins))| match ins {
-            Ins::Bl(target) => unwrap_arm64_call(image, pc, target).map(|real| (at, real)),
-            _ => None,
-        })
-        .collect();
-    // Settings user view field: function loads a 32-bit field at #off from x0 or its copy, cbz, and adds #off to x0.
-    let settings = calls
-        .iter()
-        .find_map(|&(_, target)| {
-            let body = decode_arm64(image, target, 0x60).ok()?;
-            let mut zero_tested = Vec::new();
-            for pair in body.windows(2) {
-                if let [
-                    (
-                        _,
-                        Ins::Load {
-                            rt,
-                            rn,
-                            offset,
-                            size: 4,
-                            mode: Addressing::Offset,
-                            simd: false,
-                        },
-                    ),
-                    (
-                        _,
-                        Ins::Cbz {
-                            rt: crt,
-                            nonzero: false,
-                            ..
-                        },
-                    ),
-                ] = pair
-                    && *rn < 29
-                    && *offset > 0
-                    && *crt == *rt
-                {
-                    zero_tested.push(*offset as usize);
-                }
-            }
-            zero_tested.into_iter().find(|&off| {
-                body.iter().any(|&(_, ins)| {
-                    matches!(
-                        ins,
-                        Ins::Add {
-                            rd,
-                            rn: 0,
-                            imm,
-                            flags: false,
-                        } if rd < 29 && imm as usize == off
-                    )
-                })
-            })
-        })
-        .ok_or("settings user view field missing")?;
-
-    // (read, workspace): pair where second function is `add x0, x0, #off; b clone` or inlined `WeakEntity::clone`.
-    let (read, workspace) = calls
-        .windows(2)
-        .find_map(|pair| {
-            let body = decode_arm64(image, pair[1].1, 0x40).ok()?;
-            match body.as_slice() {
-                [
-                    (
-                        _,
-                        Ins::Add {
-                            rd: 0,
-                            rn: 0,
-                            imm,
-                            flags: false,
-                        },
-                    ),
-                    (_, Ins::B(_)),
-                    ..,
-                ] if *imm > 0 && entity_lookup_arm64(image, pair[0].1).is_ok() => Some((pair[0].1, *imm as usize)),
-                [
-                    (
-                        _,
-                        Ins::Load {
-                            rn: 0,
-                            offset: o0,
-                            size: 4,
-                            mode: Addressing::Offset,
-                            simd: false,
-                            ..
-                        },
-                    ),
-                    (
-                        _,
-                        Ins::Load {
-                            rn: 0,
-                            offset: o1,
-                            size: 4,
-                            mode: Addressing::Offset,
-                            simd: false,
-                            ..
-                        },
-                    ),
-                    (
-                        _,
-                        Ins::Load {
-                            rn: 0,
-                            offset: o2,
-                            size: 8,
-                            mode: Addressing::Offset,
-                            simd: false,
-                            ..
-                        },
-                    ),
-                    rest @ ..,
-                ] if *o0 > 0 && *o1 == *o0 + 4 && *o2 == *o0 + 8 => {
-                    let ret = rest
-                        .iter()
-                        .position(|&(_, ins)| matches!(ins, Ins::Ret))
-                        .unwrap_or(rest.len());
-                    let head = &rest[..ret];
-                    let checks_unallocated = head.iter().any(|&(_, ins)| {
-                        matches!(
-                            ins,
-                            Ins::Add {
-                                rd: 31,
-                                imm: 1,
-                                flags: true,
-                                ..
-                            }
-                        )
-                    });
-                    let stores_weak = head.iter().any(|&(_, ins)| {
-                        matches!(
-                            ins,
-                            Ins::Store {
-                                rn: 8,
-                                offset: 8,
-                                size: 8,
-                                mode: Addressing::Offset,
-                                simd: false,
-                                ..
-                            }
-                        )
-                    });
-                    (checks_unallocated && stores_weak).then_some((pair[0].1, *o0 as usize))
-                }
-                _ => None,
-            }
-        })
-        .ok_or("settings workspace handle missing")?;
-
-    let entity = entity_lookup_arm64(image, read).map(|lookup| EntityRead {
-        read,
-        workspace,
-        lookup,
-    });
-
-    // update_entity: called with x5 set to an adrp+add vtable and w3 set to a small type-name length (<= 128).
-    // Newer builds outline the call into a small 1-hop helper called from `section`.
-    let scan_updates = |code: &[(usize, Ins)]| -> Vec<usize> {
-        code.iter()
-            .enumerate()
-            .filter_map(|(at, &(pc, ins))| {
-                let Ins::Bl(raw_target) = ins else {
-                    return None;
-                };
-                let real = unwrap_arm64_call(image, pc, raw_target)?;
-                let pre = &code[at.saturating_sub(10)..at];
-                let has_vtable = pre.windows(2).any(|w| {
-                    matches!(
-                        w,
-                        [
-                            (_, Ins::Adrp { rd: 5, .. }),
-                            (
-                                _,
-                                Ins::Add {
-                                    rd: 5,
-                                    rn: 5,
-                                    flags: false,
-                                    ..
-                                }
-                            )
-                        ]
-                    )
-                });
-                if !has_vtable {
-                    return None;
-                }
-                let has_len = pre
-                    .iter()
-                    .any(|&(_, pi)| matches!(pi, Ins::Mov { rd: 3, imm } if (16..=128).contains(&imm)))
-                    || (raw_target != real
-                        && decode_arm64(image, raw_target, 0x24).is_ok_and(|h| {
-                            h.iter()
-                                .any(|&(_, hi)| matches!(hi, Ins::Mov { rd: 3, imm } if (16..=128).contains(&imm)))
-                        }));
-                has_len.then_some(real)
-            })
-            .collect()
-    };
-    let mut updates = scan_updates(&section);
-    if updates.is_empty() {
-        let mut seen = std::collections::BTreeSet::new();
-        for &(_, target) in &calls {
-            if !seen.insert(target) {
-                continue;
-            }
-            let Some((cs, ce)) = image.function_bounds(target) else {
-                continue;
-            };
-            if cs != target || ce <= cs || ce - cs > 0x400 {
-                continue;
-            }
-            if let Ok(helper) = decode_arm64(image, cs, ce - cs) {
-                updates.extend(scan_updates(&helper));
-            }
-        }
     }
     let update = match updates.as_slice() {
         [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
@@ -4422,9 +3183,79 @@ fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String
     if resets.is_empty() {
         return Err("reset voice settings not found".to_owned());
     }
+    // The wrapper first calls the app API, checks what it returns, loads the confirm slot from it and copies the body: by a call
+    // that takes its size, a `rep movs` or vector stores to the stack.
+    let opens = |wrapper: usize| {
+        let (mut first, mut checked, mut slot, mut zero, mut copied) = (None, None, None, false, 0);
+        flow::walk_outlined(
+            image,
+            flow::Returns::InRegister,
+            wrapper,
+            wrapper + 0x100,
+            |insn, state| {
+                if first.is_none()
+                    && let Value::Returned(callee) = state.value(ops::Reg(0))
+                {
+                    first = Some(callee);
+                }
+                if let Some(test) = state.test(insn)
+                    && let Value::Returned(Some(api)) = test.lhs
+                    && test.rhs == Value::Constant(0)
+                {
+                    checked = Some(api);
+                }
+                let Some((api, confirm)) = slot else {
+                    if let Op::Load { mem, size: 8, .. } = insn.op
+                        && let Value::Loaded {
+                            from: Holder::Returned(Some(api)),
+                            offset,
+                            size: 8,
+                        } = state.load(mem, 0, 8)
+                        && offset > 0
+                        && checked == Some(api)
+                        && first == Some(Some(api))
+                    {
+                        slot = Some((api, offset as usize));
+                    }
+                    return ControlFlow::Continue(());
+                };
+                match insn.op {
+                    Op::Call(ops::Target::Register(_)) | Op::Return => {
+                        ControlFlow::Break((zero && copied > 0).then_some((api, confirm, copied)))
+                    }
+                    Op::Call(_) => match state.argument(2) {
+                        Value::Constant(size) if size > 0 => ControlFlow::Break(Some((api, confirm, size as usize))),
+                        _ => ControlFlow::Continue(()),
+                    },
+                    Op::Copy { count, size, .. } => match state.value(count) {
+                        Value::Constant(count) if count > 0 => {
+                            ControlFlow::Break(Some((api, confirm, count as usize * usize::from(size))))
+                        }
+                        _ => ControlFlow::Continue(()),
+                    },
+                    Op::Store {
+                        src: Operand::Reg(src),
+                        pair,
+                        mem,
+                        size,
+                    } if src.0 >= 32 && mem.base == Some(ops::Reg::SP) && mem.mode == Addressing::Offset => {
+                        if mem.offset >= 0 {
+                            zero |= mem.offset == 0;
+                            copied = copied
+                                .max(mem.offset as usize + usize::from(size) * if pair.is_some() { 2 } else { 1 });
+                        }
+                        ControlFlow::Continue(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                }
+            },
+        )
+        .flatten()
+    };
     let walked: Vec<(usize, usize, usize, usize, usize)> = resets
         .into_iter()
         .filter_map(|reset| {
+            // The opener that calls the builder and then the wrapper may be inlined into the dialog.
             let calls = direct_calls(image, reset, 0x100, false).ok()?;
             let openers = calls
                 .iter()
@@ -4434,100 +3265,19 @@ fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String
                     let [builder, wrapper] = pair else {
                         return None;
                     };
-                    let wrapper_code = decode_arm64(image, *wrapper, 0x100).ok()?;
-                    let (at, api, confirm) = wrapper_code.windows(3).enumerate().find_map(|(i, w)| {
-                        let [
-                            (pc, Ins::Bl(target)),
-                            (
-                                _,
-                                Ins::Cbz {
-                                    rt: 0, nonzero: false, ..
-                                },
-                            ),
-                            (
-                                _,
-                                Ins::Load {
-                                    rn: 0,
-                                    offset,
-                                    size: 8,
-                                    mode: Addressing::Offset,
-                                    simd: false,
-                                    ..
-                                },
-                            ),
-                        ] = w
-                        else {
-                            return None;
-                        };
-                        if *offset <= 0 {
-                            return None;
-                        }
-                        let api = unwrap_arm64_call(image, *pc, *target)?;
-                        Some((i + 2, api, *offset as usize))
-                    })?;
-                    let rest = &wrapper_code[at + 1..];
-                    let body = rest
-                        .iter()
-                        .find_map(|&(_, ins)| match ins {
-                            Ins::Mov { rd: 2, imm } if imm > 0 && imm <= 0x100 => Some(imm as usize),
-                            Ins::Bl(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| {
-                                h.into_iter().find_map(|(_, hi)| match hi {
-                                    Ins::Mov { rd: 2, imm } if imm > 0 && imm <= 0x100 => Some(imm as usize),
-                                    _ => None,
-                                })
-                            }),
-                            _ => None,
-                        })
-                        .or_else(|| {
-                            // Newer Canary builds inline `memcpy(sp, body, size)` into SIMD `stp`/`str` into `[sp, #off]`.
-                            let mut saw_zero = false;
-                            let mut max_end = 0usize;
-                            for &(_, ins) in rest {
-                                match ins {
-                                    Ins::Blr(_) | Ins::Ret => break,
-                                    Ins::StorePair {
-                                        rn: 31,
-                                        offset,
-                                        size,
-                                        mode: Addressing::Offset,
-                                        simd: true,
-                                        ..
-                                    } if offset >= 0 => {
-                                        if offset == 0 {
-                                            saw_zero = true;
-                                        }
-                                        max_end = max_end.max(offset as usize + size as usize * 2);
-                                    }
-                                    Ins::Store {
-                                        rn: 31,
-                                        offset,
-                                        size,
-                                        mode: Addressing::Offset,
-                                        simd: true,
-                                        ..
-                                    } if offset >= 0 => {
-                                        if offset == 0 {
-                                            saw_zero = true;
-                                        }
-                                        max_end = max_end.max(offset as usize + size as usize);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            (saw_zero && max_end > 0 && max_end <= 0x100).then_some(max_end)
-                        })?;
+                    let (api, confirm, body) = opens(*wrapper)?;
                     Some((*builder, *wrapper, api, confirm, body))
                 })
             })
         })
         .collect();
-    let Some(&(builder, wrapper, api, confirm, body)) = walked.first() else {
+    let [(builder, wrapper, api, confirm, body), ..] = walked[..] else {
         return Err("confirm modal API missing".to_owned());
     };
-    if !walked.iter().all(|&(_, _, other_api, other_confirm, other_body)| {
-        other_api == api && other_confirm == confirm && other_body == body
+    if walked.iter().any(|&(other, _, other_api, other_confirm, other_body)| {
+        (other, other_api, other_confirm, other_body) != (builder, api, confirm, body)
     }) {
-        return Err("confirm modal API not unique".to_owned());
+        return Err("confirm dialogs disagree on the confirm modal API".to_owned());
     }
     if body > 0x100 || confirm > 0x4000 {
         return Err("confirm modal API layout changed".to_owned());
@@ -4868,426 +3618,182 @@ fn confirm_labels(image: &Image, modals: &Modals, labels: usize) -> Result<Confi
     Ok(Confirm::Labels { cancel, variant })
 }
 
-// ASM: the body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open with a tail jump to the body drop, which drops each Message, then tail jumps to the Option drop.
+// The body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open
+// with a tail jump to the body drop, which drops each Message, then drops the Option, inline or with a tail jump.
 fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
-    if image.arm64 {
-        return confirm_records_arm64(image, modals);
-    }
-    let (args, _) = abi(image);
     let variant = CONFIRM_RECORDS_BODY - 8;
-    let heap = |ins: &Instruction| {
-        ins.op0_kind() == OpKind::Memory
-            && ins.memory_index() == Register::None
-            && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
-    };
-    let builder: Vec<_> = code(image, modals.builder, 0x200)?
-        .into_iter()
-        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-        .collect();
-    let some = builder.iter().any(|ins| {
-        ins.mnemonic() == Mnemonic::Mov
-            && heap(ins)
-            && ins.memory_displacement64() == 0
-            && ins.memory_size() == MemorySize::UInt64
-            && ins.op1_kind() == OpKind::Immediate32to64
-            && ins.immediate32to64() == 1
-    });
-    let style = builder.iter().any(|ins| {
-        ins.mnemonic() == Mnemonic::Mov
-            && heap(ins)
-            && ins.memory_displacement64() as usize == variant
-            && ins.op1_kind() == OpKind::Immediate8
-            && ins.immediate8() == 2
-    });
-    if !some || !style {
-        return Err("confirm builder does not set a cancel and the variant".to_owned());
-    }
-    // On Linux the maker is called through its GOT slot, or a register loaded from it.
-    let mut makers: Vec<usize> = builder
-        .iter()
-        .enumerate()
-        .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call)
-        .filter_map(|(at, ins)| match ins.op0_kind() {
-            OpKind::Register => builder[..at]
-                .iter()
-                .rfind(|load| load.mnemonic() == Mnemonic::Mov && load.op0_register() == ins.op0_register())
-                .filter(|load| load.is_ip_rel_memory_operand())
-                .and_then(|load| image.read(load.ip_rel_memory_address() as usize, 8))
-                .map(|slot| usize::from_le_bytes(slot.try_into().unwrap())),
-            _ => call_target(image, ins),
-        })
-        .collect();
-    let calls = makers.len();
-    makers.dedup();
-    let [maker] = makers[..] else {
-        return Err(format!(
-            "confirm builder calls {calls} functions, expected one Message maker four times"
-        ));
-    };
-    let reads_hash = code(image, maker, 0x60)?.iter().any(|ins| {
-        ins.mnemonic() == Mnemonic::Mov
-            && ins.op1_kind() == OpKind::Memory
-            && ins.memory_size() == MemorySize::UInt64
-            && ins.memory_displacement64() as usize == size_of::<IntlRecord>() - 8
-            && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
-    });
-    if calls != 4 || !reads_hash {
-        return Err("confirm Message maker does not take an intl record".to_owned());
-    }
-    let tail = |function: usize, len: usize| -> Result<usize, String> {
-        let (start, end) = image.function_bounds(function).unwrap_or((function, function + len));
-        code(image, function, (end - function).min(len))?
-            .into_iter()
-            .filter(|ins| ins.mnemonic() == Mnemonic::Jmp && ins.op0_kind() == OpKind::NearBranch64)
-            .map(|ins| ins.near_branch_target() as usize)
-            .rfind(|target| !(start..end).contains(target))
-            .ok_or_else(|| format!("no tail jump in {function:#x}"))
-    };
-    let body_drop = tail(modals.wrapper, 0x200)?;
-    let (_, drop_end) = image
-        .function_bounds(body_drop)
-        .filter(|&(start, _)| start == body_drop)
-        .ok_or("confirm body drop has no unwind info")?;
-    let cancel_drop = tail(body_drop, 0x80)?;
-    // Linux keeps the landing pads after the tail jump.
-    let drop_code: Vec<_> = code(image, body_drop, drop_end - body_drop)?
-        .into_iter()
-        .take_while(|ins| ins.mnemonic() != Mnemonic::Jmp || ins.near_branch_target() as usize != cancel_drop)
-        .collect();
-    let mut fields = Vec::new();
-    let mut message_drop = None;
-    for pair in drop_code.windows(2) {
-        let [set, call] = pair else { continue };
-        if call.mnemonic() != Mnemonic::Call || call.op0_kind() != OpKind::NearBranch64 {
-            continue;
-        }
-        let field = match set.mnemonic() {
-            Mnemonic::Add if set.op0_register() == args[0] => set.immediate32to64() as usize,
-            Mnemonic::Lea if set.op0_register() == args[0] => set.memory_displacement64() as usize,
-            _ => return Err(format!("confirm body drop at {:#x} has an unknown call", call.ip())),
-        };
-        if *message_drop.get_or_insert(call.near_branch_target()) != call.near_branch_target() {
-            return Err("confirm body drop calls two drops".to_owned());
-        }
-        fields.push(field);
-    }
-    let message_drop = message_drop.ok_or("confirm body drop calls nothing")? as usize;
-    let (option, payload_offset) = if cancel_drop == message_drop {
-        // Newer builds inline Option::drop into body_drop and tail-jump straight to message_drop.
-        let inline = drop_code
-            .windows(4)
-            .rposition(|w| {
-                w[0].mnemonic() == Mnemonic::Cmp
-                    && w[0].memory_displacement64() == 0
-                    && matches!(w[0].memory_size(), MemorySize::UInt8 | MemorySize::UInt64)
-                    && w[0].immediate32to64() == 0
-                    && w[1].mnemonic() == Mnemonic::Je
-            })
-            .and_then(|test| {
-                drop_code[test..]
-                    .iter()
-                    .find(|ins| {
-                        ins.mnemonic() == Mnemonic::Add
-                            && ins.op0_register() != Register::RSP
-                            && ins.op1_kind() == OpKind::Immediate8to64
-                    })
-                    .map(|ins| ins.immediate32to64() as usize)
-            })
-            .ok_or_else(|| format!("{cancel_drop:#x} is not an inlined cancel Option drop"))?;
-        (inline, inline)
-    } else {
-        let option = match code(image, cancel_drop, 0x10)?.as_slice() {
-            [test, skip, step, jmp, ..]
-                if test.mnemonic() == Mnemonic::Cmp
-                    && test.memory_base() == args[0]
-                    && test.memory_displacement64() == 0
-                    && test.memory_size() == MemorySize::UInt8
-                    && test.immediate8() == 0
-                    && skip.mnemonic() == Mnemonic::Je
-                    && step.mnemonic() == Mnemonic::Add
-                    && step.op0_register() == args[0]
-                    && jmp.mnemonic() == Mnemonic::Jmp
-                    && jmp.near_branch_target() as usize == message_drop =>
-            {
-                step.immediate32to64() as usize
-            }
-            _ => return Err(format!("{cancel_drop:#x} is not the cancel Option drop")),
-        };
-        (option, 0)
-    };
-    let message = fields.first().map_or(0, |first| first - option);
-    if option != 8
-        || fields != [option + message, option + 2 * message, option + 3 * message]
-        || option + 4 * message != variant
-    {
-        return Err(format!(
-            "confirm body fields {fields:x?} with the cancel at 0x{option:x} do not fit 0x{CONFIRM_RECORDS_BODY:x} bytes"
-        ));
-    }
-    Ok(Confirm::Records {
-        cancel_drop,
-        payload_offset,
-    })
-}
-
-fn confirm_records_arm64(image: &Image, modals: &Modals) -> Result<Confirm, String> {
-    let variant = CONFIRM_RECORDS_BODY - 8;
-    let builder = decode_arm64(image, modals.builder, 0x200)?;
-    let end = builder
-        .iter()
-        .position(|&(_, ins)| matches!(ins, Ins::Ret | Ins::B(_)))
-        .unwrap_or(builder.len());
-    let body = &builder[..end];
-    // Confirm builder writes Option::Some discriminant `1` at [out + 0] (inline or via an outlined helper)
-    // and variant byte `2` at [out + variant].
-    let sets_some = |insns: &[(usize, Ins)]| {
-        insns.windows(2).any(|w| {
-            matches!(
-                w,
-                [(_, Ins::Mov { rd, imm: 1 }), (_, Ins::Store {
-                    rt,
-                    rn,
-                    offset: 0,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                })] if *rt == *rd && *rn < 29
-            )
-        })
-    };
-    let some = sets_some(body)
-        || body.iter().any(|&(_, ins)| {
-            let Ins::Bl(helper) = ins else { return false };
-            decode_arm64(image, helper, 24).is_ok_and(|h| {
-                let h_end = h.iter().position(|&(_, hi)| matches!(hi, Ins::Ret)).unwrap_or(0);
-                sets_some(&h[..h_end])
-            })
-        });
-    let style = body.windows(2).any(|w| {
-        matches!(
-            w,
-            [(_, Ins::Mov { rd, imm: 2 }), (_, Ins::Store {
-                rt,
-                rn,
-                offset,
-                size: 1,
-                mode: Addressing::Offset,
-                simd: false,
-            })] if *rt == *rd && *rn < 29 && *offset as usize == variant
-        )
-    });
-    if !some || !style {
-        return Err("confirm builder does not set a cancel and the variant".to_owned());
-    }
-    let mut makers: Vec<usize> = body
-        .iter()
-        .filter_map(|&(pc, ins)| match ins {
-            Ins::Bl(target) => unwrap_arm64_call(image, pc, target),
-            _ => None,
-        })
-        .collect();
-    let calls = makers.len();
-    makers.dedup();
-    let [maker] = makers[..] else {
-        return Err(format!(
-            "confirm builder calls {calls} functions, expected one Message maker four times"
-        ));
-    };
-    let reads_hash = decode_arm64(image, maker, 0x80)?.iter().any(|&(_, ins)| {
-        matches!(
-            ins,
-            Ins::Load {
-                rn,
-                offset,
-                size: 8,
-                mode: Addressing::Offset,
-                simd: false,
-                ..
-            } if rn < 29 && offset as usize == size_of::<IntlRecord>() - 8
-        )
-    });
-    if calls != 4 || !reads_hash {
-        return Err("confirm Message maker does not take an intl record".to_owned());
-    }
-    let tail_arm64 = |function: usize, len: usize| -> Result<usize, String> {
-        let (start, end) = image.function_bounds(function).unwrap_or((function, function + len));
-        let insns = decode_arm64(image, function, (end - function).min(len))?;
-        let target = insns
-            .iter()
-            .rev()
-            .find_map(|&(pc, ins)| match ins {
-                Ins::B(dest) if !(start..end).contains(&dest) => Some((pc, dest)),
-                _ => None,
-            })
-            .ok_or_else(|| format!("no tail jump in {function:#x}"))?;
-        // Unwrap any outlined epilogue stub (restores callee-saved regs / releases sp, no `bl`,
-        // tail-branches to the real drop) even if it has its own `LC_FUNCTION_STARTS` entry.
-        let mut dest = target.1;
-        for _ in 0..3 {
-            let Ok(h) = decode_arm64(image, dest, 32) else { break };
-            let mut tail = None;
-            let mut epilogue_only = true;
-            for &(_, hi) in &h {
-                match hi {
-                    Ins::B(next) => {
-                        tail = Some(next);
-                        break;
-                    }
-                    Ins::Load { rn: 31, .. }
-                    | Ins::LoadPair { rn: 31, .. }
-                    | Ins::Add {
-                        rd: 31,
-                        rn: 31,
-                        flags: false,
-                        ..
-                    } => {}
-                    _ => {
-                        epilogue_only = false;
-                        break;
+    let builder = modals.builder..modals.builder + 0x200;
+    let own = image
+        .function_bounds(modals.builder)
+        .map_or(builder.clone(), |(start, end)| start..end);
+    let (mut some, mut style, mut makers) = (false, false, Vec::new());
+    flow::walk_outlined(
+        image,
+        flow::Returns::InRegister,
+        builder.start,
+        builder.end,
+        |insn, state| {
+            match insn.op {
+                Op::Return if builder.contains(&insn.at) => return ControlFlow::Break(()),
+                Op::Jump(target)
+                    if builder.contains(&insn.at)
+                        && !matches!(target, ops::Target::Direct(at) if own.contains(&at)) =>
+                {
+                    return ControlFlow::Break(());
+                }
+                Op::Store { src, mem, size, .. }
+                    if !matches!(state.address(mem, 0), Value::Stack(_) | Value::Address(_)) =>
+                {
+                    let value = state.operand(src);
+                    some |= size == 8 && mem.accessed() == 0 && value == Value::Constant(1);
+                    style |= size == 1 && mem.accessed() as usize == variant && value == Value::Constant(2);
+                }
+                Op::Call(ops::Target::Register(reg)) if builder.contains(&insn.at) => {
+                    if let Value::Static(slot) = state.value(reg) {
+                        makers.extend(image.slot(slot, Slots::Unchecked));
                     }
                 }
+                Op::Call(_) if builder.contains(&insn.at) => {
+                    makers.extend(
+                        direct_calls(image, insn.at, insn.len, false)
+                            .ok()
+                            .and_then(|calls| calls.first().copied()),
+                    );
+                }
+                _ => {}
             }
-            match tail.filter(|_| epilogue_only) {
+            ControlFlow::Continue(())
+        },
+    );
+    if !some || !style {
+        return Err("confirm builder does not set a cancel and the variant".to_owned());
+    }
+    let calls = makers.len();
+    makers.dedup();
+    let [maker] = makers[..] else {
+        return Err(format!(
+            "confirm builder calls {calls} functions, expected one Message maker four times"
+        ));
+    };
+    let reads_hash = flow::walk(image, maker, maker + 0x80, |insn, state| match insn.op {
+        Op::Load { mem, size: 8, pair: None, .. }
+            if matches!(state.load(mem, 0, 8), Value::Loaded { offset, size: 8, .. } if offset as usize == size_of::<IntlRecord>() - 8) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_some();
+    if calls != 4 || !reads_hash {
+        return Err("confirm Message maker does not take an intl record".to_owned());
+    }
+    let unwrap = |mut dest: usize| {
+        for _ in 0..3 {
+            let tail = ops::code(image, dest, dest + 32)
+                .into_iter()
+                .find_map(|insn| match insn.op {
+                    Op::Jump(ops::Target::Direct(next)) => Some(Some(next)),
+                    Op::Load { mem, .. } if mem.base == Some(ops::Reg::SP) => None,
+                    Op::Add {
+                        dst: ops::Reg::SP,
+                        src: ops::Reg::SP,
+                        ..
+                    } => None,
+                    _ => Some(None),
+                });
+            match tail.flatten() {
                 Some(next) => dest = next,
                 None => break,
             }
         }
-        Ok(dest)
+        dest
     };
-    let body_drop = tail_arm64(modals.wrapper, 0x200)?;
+    let (start, end) = image
+        .function_bounds(modals.wrapper)
+        .unwrap_or((modals.wrapper, modals.wrapper + 0x200));
+    let body_drop = ops::code(image, modals.wrapper, end.min(modals.wrapper + 0x200))
+        .into_iter()
+        .rev()
+        .filter_map(|insn| match insn.op {
+            Op::Jump(ops::Target::Direct(target)) if !(start..end).contains(&target) => Some(target),
+            _ => None,
+        })
+        .next()
+        .map(unwrap)
+        .ok_or_else(|| format!("no tail jump in {:#x}", modals.wrapper))?;
     let (_, drop_end) = image
         .function_bounds(body_drop)
         .filter(|&(start, _)| start == body_drop)
         .ok_or("confirm body drop has no unwind info")?;
-    let cancel_drop = tail_arm64(body_drop, drop_end - body_drop)?;
-    let drop_code: Vec<_> = decode_arm64(image, body_drop, drop_end - body_drop)?
-        .into_iter()
-        .take_while(|&(_, ins)| !matches!(ins, Ins::B(t) if t == cancel_drop))
-        .collect();
+    let in_body = |value: Value| match value {
+        Value::Offset {
+            from: Holder::Argument(0),
+            offset,
+        } if offset > 0 => Some(offset as usize),
+        _ => None,
+    };
+    let tested = |test: Option<flow::Test>| {
+        test.is_some_and(|test| {
+            matches!(
+                test.lhs,
+                Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset: 0,
+                    ..
+                }
+            ) && test.rhs == Value::Constant(0)
+                && test.cond == ops::Cond::Equal
+        })
+    };
     let mut fields = Vec::new();
     let mut message_drop = None;
-    for pair in drop_code.windows(2) {
-        let [(_, set), (call_pc, Ins::Bl(target))] = pair else {
-            continue;
-        };
-        let Some(real) = unwrap_arm64_call(image, *call_pc, *target) else {
-            continue;
-        };
-        let Ins::Add {
-            rd: 0,
-            rn,
-            imm,
-            flags: false,
-        } = *set
-        else {
-            return Err(format!("confirm body drop at {call_pc:#x} has an unknown call"));
-        };
-        if rn >= 29 || imm <= 0 {
-            return Err(format!("confirm body drop at {call_pc:#x} has an unknown offset"));
+    let mut checked = false;
+    let (cancel_drop, passed) = flow::walk(image, body_drop, drop_end, |insn, state| {
+        match insn.op {
+            Op::Jump(ops::Target::Direct(target)) if !(body_drop..drop_end).contains(&target) => {
+                return ControlFlow::Break(Ok((unwrap(target), in_body(state.argument(0)).filter(|_| checked))));
+            }
+            Op::Call(_) => {
+                let Some(real) = direct_calls(image, insn.at, insn.len, false)
+                    .ok()
+                    .and_then(|calls| calls.first().copied())
+                else {
+                    return ControlFlow::Continue(());
+                };
+                let Some(field) = in_body(state.argument(0)) else {
+                    return ControlFlow::Break(Err(format!("confirm body drop at {:#x} has an unknown call", insn.at)));
+                };
+                if *message_drop.get_or_insert(real) != real {
+                    return ControlFlow::Break(Err("confirm body drop calls two drops".to_owned()));
+                }
+                fields.push(field);
+            }
+            Op::Branch(_) => checked |= tested(state.test(insn)),
+            _ => {}
         }
-        if *message_drop.get_or_insert(real) != real {
-            return Err("confirm body drop calls two drops".to_owned());
-        }
-        fields.push(imm as usize);
-    }
+        ControlFlow::Continue(())
+    })
+    .unwrap_or_else(|| Err(format!("no tail jump in {body_drop:#x}")))?;
     let message_drop = message_drop.ok_or("confirm body drop calls nothing")?;
     let (option, payload_offset) = if cancel_drop == message_drop {
-        // Newer builds inline Option::drop into body_drop and tail-jump straight to message_drop:
-        // `ldr xR, [base, #0]; cbz xR, ...; add x0, base, #option; ...; b message_drop`.
-        let inline = drop_code
-            .windows(3)
-            .rfind(|w| {
-                matches!(
-                    (w[0].1, w[1].1, w[2].1),
-                    (
-                        Ins::Load {
-                            rt,
-                            rn,
-                            offset: 0,
-                            size: 8,
-                            mode: Addressing::Offset,
-                            simd: false,
-                        },
-                        Ins::Cbz {
-                            rt: crt,
-                            nonzero: false,
-                            ..
-                        },
-                        Ins::Add {
-                            rd: 0,
-                            rn: arn,
-                            imm,
-                            flags: false,
-                        },
-                    ) if rt == crt && rn < 29 && arn == rn && imm > 0
-                )
-            })
-            .and_then(|w| match w[2].1 {
-                Ins::Add { imm, .. } => Some(imm as usize),
-                _ => None,
-            })
-            .ok_or_else(|| format!("{cancel_drop:#x} is not an inlined cancel Option drop"))?;
+        // Newer builds inline Option::drop into body_drop and tail-jump straight to message_drop.
+        let inline = passed.ok_or_else(|| format!("{cancel_drop:#x} is not an inlined cancel Option drop"))?;
         (inline, inline)
     } else {
-        let cancel_insns = decode_arm64(image, cancel_drop, 0x14)?;
-        let option = match cancel_insns.as_slice() {
-            [
-                (
-                    _,
-                    Ins::Load {
-                        rt,
-                        rn: 0,
-                        offset,
-                        size: 8,
-                        mode: Addressing::PostIndex,
-                        simd: false,
-                    },
-                ),
-                (
-                    _,
-                    Ins::Cbz {
-                        rt: crt,
-                        nonzero: false,
-                        ..
-                    },
-                ),
-                (_, Ins::B(dest)),
-                ..,
-            ] if *rt == *crt && *offset > 0 && *dest == message_drop => *offset as usize,
-            [
-                (
-                    _,
-                    Ins::Load {
-                        rt,
-                        rn: 0,
-                        offset: 0,
-                        size: 8,
-                        mode: Addressing::Offset,
-                        simd: false,
-                    },
-                ),
-                (
-                    _,
-                    Ins::Cbz {
-                        rt: crt,
-                        nonzero: false,
-                        ..
-                    },
-                ),
-                (
-                    _,
-                    Ins::Add {
-                        rd: 0,
-                        rn: 0,
-                        imm,
-                        flags: false,
-                    },
-                ),
-                (_, Ins::B(dest)),
-                ..,
-            ] if *rt == *crt && *imm > 0 && *dest == message_drop => *imm as usize,
-            _ => return Err(format!("{cancel_drop:#x} is not the cancel Option drop")),
-        };
+        let mut checked = false;
+        let option = flow::walk(image, cancel_drop, cancel_drop + 0x14, |insn, state| match insn.op {
+            Op::Branch(_) => {
+                checked |= tested(state.test(insn));
+                ControlFlow::Continue(())
+            }
+            Op::Jump(ops::Target::Direct(target)) if target == message_drop && checked => {
+                ControlFlow::Break(in_body(state.argument(0)))
+            }
+            Op::Call(_) | Op::Jump(_) | Op::Return => ControlFlow::Break(None),
+            _ => ControlFlow::Continue(()),
+        })
+        .flatten()
+        .ok_or_else(|| format!("{cancel_drop:#x} is not the cancel Option drop"))?;
         (option, 0)
     };
     let message = fields.first().map_or(0, |first| first - option);
@@ -5315,6 +3821,12 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
             let _ = PLACEHOLDER.set(placeholder);
         }
         Err(err) => crate::log(&format!("settings: input placeholders unavailable: {err}")),
+    }
+    match prepare_text_area(image, &inputs) {
+        Ok(area) => {
+            let _ = AREAS.set(area);
+        }
+        Err(err) => crate::log(&format!("settings: multiline inputs unavailable: {err}")),
     }
     INPUTS
         .set(inputs)
@@ -5663,6 +4175,37 @@ impl Gpui {
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
         let inputs = INPUTS.get()?;
+        self.field_input(
+            parent,
+            id,
+            value,
+            placeholder,
+            edited,
+            [inputs.input_new, inputs.input_child],
+        )
+    }
+
+    pub fn text_area(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        edited: fn(&'static str, &str),
+    ) -> Option<Div> {
+        self.field_input(parent, id, value, placeholder, edited, *AREAS.get()?)
+    }
+
+    fn field_input(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        edited: fn(&'static str, &str),
+        [element_new, element_child]: [usize; 2],
+    ) -> Option<Div> {
+        let inputs = INPUTS.get()?;
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
             RENDER_WINDOW.load(Ordering::Relaxed),
@@ -5723,20 +4266,20 @@ impl Gpui {
             let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
-                let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
+                let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
-                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(inputs.input_child);
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(element_child);
                 child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
             }
             #[cfg(target_arch = "aarch64")]
             {
                 arm64::call_sret(
-                    inputs.input_new,
+                    element_new,
                     input.0.as_mut_ptr(),
                     [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
                 );
                 arm64::call_sret(
-                    inputs.input_child,
+                    element_child,
                     out.0.as_mut_ptr(),
                     [
                         parent.0.as_mut_ptr() as usize,
@@ -6747,6 +5290,25 @@ mod tests {
     #[test]
     fn locates_macos_modal_functions() {
         locates("EQUICORD_TEST_MACHO");
+    }
+
+    #[test]
+    fn locates_the_multiline_text_area() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let refused = |what: &str, refusal: String| -> ! { panic!("{variable}: {what}: {refusal}") };
+            let m = modals(&image, super::super::locate::section_renderer(&image).unwrap()).unwrap();
+            let inputs =
+                prepare_inputs(&image, m.entity.unwrap().lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
+            let [area_new, area_child] =
+                prepare_text_area(&image, &inputs).unwrap_or_else(|refusal| refused("text area", refusal));
+            let mut pins = Pins::open(&image, "modal.text_area");
+            pins.address("new", area_new);
+            pins.address("child", area_child);
+            pins.pin("size", Size(text_input_size(&image, area_child).unwrap()));
+        }
     }
 
     #[test]
