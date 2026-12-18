@@ -44,7 +44,6 @@ jobs:
 
                   COUNT=$(git rev-list --count "$LAST..$NEW")
                   [ "$COUNT" -gt 0 ] || { echo "No new commits"; exit 0; }
-                  COMMITS=$(git log --no-merges --format="- [\`%h\`](https://github.com/$UP/commit/%H) %s, %ad" --date=format:'%b %d' "$LAST..$NEW" | head -60)
                   FILES=$(git diff --name-only "$LAST" "$NEW")
                   PLUGINS=$(echo "$FILES" | grep -oP '^src/(plugins|equicordplugins)/\K[^/]+' | sed 's/\.[jt]sx\?$//' | sort -u | sed 's/^/`/;s/$/`/' | paste -sd, - | sed 's/,/, /g')
                   OTHER=$(echo "$FILES" | grep -vcP '^src/(plugins|equicordplugins)/' || true)
@@ -55,15 +54,6 @@ jobs:
                     echo "**Plugins touched:** ${PLUGINS:-none}"
                     echo
                     echo "**Other files changed:** $OTHER"
-                    echo
-                    echo "<details><summary>Changes</summary>"
-                    echo
-                    echo "$COMMITS"
-                    [ "$COUNT" -gt 60 ] && echo "- …and more"
-                    echo
-                    echo "</details>"
-                    echo
-                    echo "[Compare everything](https://github.com/$UP/compare/$LAST...$NEW)"
                     echo
                     echo "<!-- seen:$NEW -->"
                   } > /tmp/body.md

@@ -11,21 +11,21 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-886bbf?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-2e2e30?style=flat-square)](#platforms)
 
-[**Website**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Tester build**](#about-the-tester-build) · [**Coming soon**](#coming-soon) · [**Plugin status**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Regular Discord version**](https://github.com/r9inly/r9inycord-2)
+[**Website**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Download the tester build**](#install) · [**Coming soon**](#coming-soon) · [**Plugin status**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Regular Discord version**](https://github.com/r9inly/r9inycord-2)
 
 </div>
 
 ---
 
 > [!WARNING]
-> **R9inycord 2 for Phoenix is coming soon.** Right now it's a tester build: there's no installer to download yet, and the code is private while it's being finished. If you want something that just works today, use [R9inycord 2 for the regular Discord app](https://github.com/r9inly/r9inycord-2).
+> **R9inycord 2 for Phoenix is in testing.** You can download the tester build now, but it's early: expect bugs and plugins that don't work yet. If you want something that just works today, use [R9inycord 2 for the regular Discord app](https://github.com/r9inly/r9inycord-2).
 
 ## Which version do I need?
 
 | Your Discord | Use | Status |
 | --- | --- | --- |
 | The regular Discord app (most people) | [**R9inycord 2**](https://github.com/r9inly/r9inycord-2) | ✅ Stable, download the installer |
-| Discord Phoenix, the new app | **R9inycord 2 for Phoenix** (this repo) | 🧪 Tester build, build it yourself |
+| Discord Phoenix, the new app | **R9inycord 2 for Phoenix** (this repo) | 🧪 Tester build, download below |
 
 To check, open Discord's **User Settings** and look at the version at the bottom of the list on the left. If it starts with `2.0.` and says `x64`, you're on Phoenix.
 
@@ -36,8 +36,8 @@ Discord Phoenix is a brand new desktop app that Discord is writing from scratch 
 **What the tester build is**
 
 - An early, unfinished version for people who want to try R9inycord 2 on Phoenix before it's ready.
-- Source only. Like most early client mod tests, there are no ready-made downloads. You build it on your own PC from the code (steps below), which takes about 10 minutes the first time.
-- Private for now. The repository will open up once the tester build is steady enough for more people to try it.
+- Ready to download for Windows, plus a test build for Macs with Apple Silicon. You can also build it yourself from the code.
+- Updated often. Every change becomes a new tester build, and R9inycord 2 Settings → Updater installs it for you.
 
 **What to expect**
 
@@ -56,11 +56,11 @@ What's left before R9inycord 2 for Phoenix is finished:
 | --- | --- | --- |
 | 🧩 | **Every plugin working.** All of the R9inycord 2 plugins rebuilt for Phoenix. | About 80 work, 160 partly work and 120 are still placeholders. |
 | 💜 | **The R9inycord 2 plugins.** Raincord, CopyUserId, DeletedMessageLogger, HideGiftButton and KeywordHighlight. | Not ported yet. |
-| 📦 | **A one-click installer.** The same purple installer as R9inycord 2, downloaded from the website. | Built automatically for testing. It goes public with the release. |
-| 🔄 | **Automatic updates.** New versions installed from R9inycord 2 Settings → Updater. | Works, but only once the repo is public. |
+| 📦 | **A one-click installer.** The same purple installer as R9inycord 2, downloaded from the website. | ✅ Out now for Windows, as a tester build. |
+| 🔄 | **Automatic updates.** New versions installed from R9inycord 2 Settings → Updater. | ✅ Works. |
 | 🐧 | **Full Linux support.** Message hooks, toasts and devtools. | Plugins and settings pages work. |
 | 🍎 | **macOS support.** Plugins and settings pages on Mac. | Apple Silicon test build is out. It needs testing on real Macs. |
-| 🌐 | **Public release.** Open the code and post it on the website. | When the list above is mostly done. |
+| 🌐 | **Full release.** Out of testing, on the website's main download button. | When the list above is mostly done. |
 
 Follow along on the [**Phoenix page**](https://r9inly.github.io/r9inycord/phoenix.html). The plugin list there updates itself every day as plugins are finished.
 
@@ -87,9 +87,22 @@ The [**Phoenix page on the website**](https://r9inly.github.io/r9inycord/phoenix
 > [!TIP]
 > A plugin that does nothing when you turn it on is most likely **Coming soon**, not broken. Check its status on the website first.
 
+## Install
+
+**Windows**
+
+1. Turn on Phoenix in Discord and open it once.
+2. Download **[R9inycord2.Phoenix.Installer.exe](https://github.com/r9inly/r9inycord-phoenix/releases/latest/download/R9inycord2.Phoenix.Installer.exe)** and open it. If Windows says **Windows protected your PC**, press **More info**, then **Run anyway**.
+3. Press **Install R9inycord 2**. Discord closes and opens again by itself.
+4. Open **User Settings**. **R9inycord 2 Settings** is in the list on the left.
+
+**Mac (Apple Silicon, test build)**
+
+Download **[r9inycord-phoenix-macos-arm64.zip](https://github.com/r9inly/r9inycord-phoenix/releases/latest/download/r9inycord-phoenix-macos-arm64.zip)**, unzip it, and follow the README inside. It starts a separate copy of Discord Phoenix with R9inycord 2 loaded, so your normal Discord Phoenix isn't touched.
+
 ## Build it yourself
 
-This is how you install the tester build.
+Prefer to build it from the code? Here's how.
 
 ### 1. Install the tools (once)
 
