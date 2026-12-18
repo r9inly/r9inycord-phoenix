@@ -315,7 +315,7 @@ impl State {
             Flags::Kept => (self.flags, self.float),
             Flags::Compared(compared) => (Some(self.compared(compared)), false),
             Flags::Float(compared) => (Some(self.compared(compared)), true),
-            Flags::Changed => (None, false),
+            Flags::Conditional(..) | Flags::Changed => (None, false),
         };
         let mut set: Vec<(Reg, Value)> = Vec::new();
         let written_back = |state: &State, mem: Mem| match (mem.mode, mem.base) {
@@ -367,7 +367,11 @@ impl State {
                 size,
             } => {
                 let plus = plus.map_or(Value::Constant(0), |plus| self.value(plus));
-                let value = match (self.value(src), self.operand(by), plus) {
+                let src = match src {
+                    Operand::Mem(mem) => self.load(mem, 0, size),
+                    src => self.operand(src),
+                };
+                let value = match (src, self.operand(by), plus) {
                     (Value::Constant(src), Value::Constant(by), Value::Constant(plus)) => {
                         Value::Constant(truncated(src.wrapping_mul(by).wrapping_add(plus), size))
                     }

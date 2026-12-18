@@ -2531,10 +2531,19 @@ fn locate_textarea_x86(image: &Image, grow_one: usize) -> Result<(usize, usize),
         (frame(len) && rows.contains(&len.memory_displacement64().wrapping_sub(16)))
             .then_some((call.ip() as usize, target))
     });
-    let found = sites
+    let (edit_rows, target) = sites
         .next()
         .filter(|_| sites.next().is_none())
         .ok_or("text area menu rows not handed to one call")?;
+    // The edit rows are the last group, the group with Send Message Button goes to the same call first.
+    let mut first = code
+        .iter()
+        .filter(|call| call_target(call) == Some(target) && (call.ip() as usize) < edit_rows);
+    let found = first
+        .next()
+        .filter(|_| first.next().is_none())
+        .map(|call| (call.ip() as usize, target))
+        .ok_or("text area menu send button group not handed to one call")?;
     crate::utils::arguments::forwards(image, found.1, 1).map_err(|err| err.describe("text area menu"))?;
     Ok(found)
 }
@@ -2578,7 +2587,7 @@ fn locate_from_entries(image: &Image, gdm: usize, entry_size: usize) -> Result<u
             }
             flow::walk(image, start, end, |insn, state| match insn.op {
                 Op::Multiply { src, by, .. }
-                    if [state.value(src), state.operand(by)].contains(&Value::Constant(entry_size as u64)) =>
+                    if [state.operand(src), state.operand(by)].contains(&Value::Constant(entry_size as u64)) =>
                 {
                     ControlFlow::Break(target)
                 }

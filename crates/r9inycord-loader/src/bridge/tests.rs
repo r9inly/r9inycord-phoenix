@@ -4942,6 +4942,16 @@ fn vencord_commands_parse_options_run_sub_commands_and_report_errors() {
                     },
                 },
                 {
+                    name: "petfile",
+                    description: "Reads an attachment",
+                    options: [{ name: "image", description: "Image", type: T.ATTACHMENT, required: true }],
+                    inputType: ApplicationCommandInputType.BUILT_IN,
+                    execute(args, ctx) {
+                        const upload = equicord.commands.uploads.getUpload(ctx.channel.id, "image", equicord.commands.DraftType.SlashCommand);
+                        sendBotMessage(ctx.channel.id, { content: `${findOption(args, "image")} ${upload.item.file.name} ${upload.size} ${upload.isImage}` });
+                    },
+                },
+                {
                     name: "broken",
                     description: "Throws",
                     execute() {
@@ -4963,8 +4973,13 @@ fn vencord_commands_parse_options_run_sub_commands_and_report_errors() {
     );
     assert_eq!(rig.send("/repeat 3 true a b"), "A B A B A B");
     assert_eq!(rig.send("/repeat 3 true a b"), "true a b true a b true a b");
+    crate::plugin_api::commands::set_native_args(
+        "/petfile cat.png".to_owned(),
+        json!([{ "name": "image", "value": "cat.png", "upload": { "id": 7, "filename": "cat.png", "size": 3 } }]),
+    );
     let send = |content: &str| json!({ "channelId": "1", "content": content, "nonce": "2" }).to_string();
     for (content, reply) in [
+        ("/petfile cat.png", "cat.png cat.png 3 true"),
         ("/repeat many words", "count must be a whole number"),
         ("/repeat 2", "text is required"),
         ("/pick size Large", "value=l"),
@@ -4999,6 +5014,7 @@ fn vencord_commands_parse_options_run_sub_commands_and_report_errors() {
         usage,
         [
             json!("/broken"),
+            json!("/petfile <image>"),
             json!("/pick <user> <size>"),
             json!("/repeat <count> [loud] <text>")
         ]
@@ -9916,6 +9932,31 @@ fn a_header_bar_factory_is_asked_again_and_its_newest_click_handler_runs() {
     assert_eq!(meta().expect("the hidden button was removed")["visible"], json!(false));
     rig.disable("HeaderFactoryTest");
     assert_eq!(meta(), None);
+}
+
+#[test]
+fn sidebar_chat_opens_under_its_header_bar_button_and_its_button_closes_it() {
+    let mut rig = Rig::new();
+    rig.builtin("SidebarChat");
+    let meta = || {
+        crate::plugin_api::extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == "SidebarChat" && entry.slot == "header_bar")
+            .expect("the button was not added")
+            .meta
+    };
+    rig.click(
+        "header_bar",
+        "SidebarChat",
+        "sidebar-chat",
+        json!({ "channelId": "154" }),
+    );
+    let open = meta();
+    assert_eq!(open["popout"]["type"], json!("stack"), "{open}");
+    assert!(open["node"].is_null(), "the panel replaced the button: {open}");
+    rig.click("header_bar", "SidebarChat", "sidebar-chat", json!({}));
+    assert!(meta()["popout"].is_null(), "the panel stayed open");
+    rig.disable("SidebarChat");
 }
 
 #[test]

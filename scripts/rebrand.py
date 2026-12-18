@@ -42,6 +42,13 @@ FIXED = [
     ("plugins.EquicordToolbox", "plugins.R9inycordToolbox"),
     ('name: "Equissant"', 'name: "Croissant"'),
     ('name: "EquicordHelper"', 'name: "R9inycordHelper"'),
+    # support commands and debug info
+    ('name: "equicord-debug"', 'name: "r9inycord-debug"'),
+    ('name: "equicord-plugins"', 'name: "r9inycord-plugins"'),
+    ("Equicord: `v${debug?.equicordVersion", "\"R9inycord 2\": `v${debug?.equicordVersion"),
+    # the helper's warning is about the upstream project's own unofficial server, so it never applies here
+    ("if (warnedUnofficial || settings.store.dismissedUnofficialGuildWarning) return;", "return; // R9inycord 2 has no unofficial server warning"),
+    ("The discord.gg/equicord invite and the server behind it do not belong to us. To avoid impersonators, please join our only official server at discord.gg/wKgT9j2xfN.", "This server isn't an official R9inycord 2 server."),
     ('name: "EquiTweaks"', 'name: "R9Tweaks"'),
     ('in EquiTweaks settings', 'in R9Tweaks settings'),
     (" You can find pre-made rules in the #textreplace-rules channel in Vencord's Server", ""),
