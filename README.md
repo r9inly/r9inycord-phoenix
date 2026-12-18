@@ -59,7 +59,7 @@ What's left before R9inycord 2 for Phoenix is finished:
 | 📦 | **A one-click installer.** The same purple installer as R9inycord 2, downloaded from the website. | Built automatically for testing. It goes public with the release. |
 | 🔄 | **Automatic updates.** New versions installed from R9inycord 2 Settings → Updater. | Works, but only once the repo is public. |
 | 🐧 | **Full Linux support.** Message hooks, toasts and devtools. | Plugins and settings pages work. |
-| 🍎 | **macOS support.** Plugins and settings pages on Mac. | The loader starts, nothing else yet. |
+| 🍎 | **macOS support.** Plugins and settings pages on Mac. | Apple Silicon test build is out. It needs testing on real Macs. |
 | 🌐 | **Public release.** Open the code and post it on the website. | When the list above is mostly done. |
 
 Follow along on the [**Phoenix page**](https://r9inly.github.io/r9inycord/phoenix.html). The plugin list there updates itself every day as plugins are finished.
