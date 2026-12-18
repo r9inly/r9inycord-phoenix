@@ -1,27 +1,26 @@
 ### Not Parity
 
 - ServerList
-  - nudgeOnClick
-  - tile shape and colour on hover and when selected on arm64
-  - Questify: selected state, Queue All Quests in the right click menu
+  - Questify: selected state, there is no Quests page signal to select it on
 
 - ChatButtons
-  - chat: "any" (isAnyChat) shows in every composer
-  - Vencord Buttons submenu in the textarea context menu (not showing yet)
+  - Vencord Buttons submenu in the textarea context menu is x86-64 only, the text area menu is not hooked on arm64
 
 - Notifications
-  - desktop notifications are Windows x64 only, show no image and never call onClose
-  - hover pause and the close button of a card do not work on Windows
+  - desktop notifications are Windows x64 only and never call onClose, and show the image only when there is no icon
 
 ### Needs Tested
 
 - ProfileSections
-  - Sections under Member Since in the popout and the DM sidebar on Windows, Linux and macOS
-  - isSideBar is always false, the DM sidebar is not told apart from the popout
+  - Sections under Member Since in the popout and the DM sidebar on Linux and macOS
 
 - NicknameIcons
   - Native profile rendering in live Linux x64 and Apple Silicon macOS clients
   - Account popout and DM sidebar coverage in Phoenix
+
+- ServerList
+  - icon tiles drawn with the rail face on macOS arm64
+  - Windows arm64, the loader reads its image as x86-64, and Linux arm64, which has no current image to check
 
 - UserArea
   - orangeGlow
@@ -29,17 +28,18 @@
 
 - ChatButtons
   - action row on Linux and macOS
+  - chat: "any" in a thread side pane, and whether a forum channel's post composer counts as the main chat
+  - Vencord Buttons submenu on Linux and macOS
 
 - Notifications
   - timeout and log limit sliders
   - bottom right and a card appearing while Phoenix is idle on Linux and macOS
 
 - MessageDecorations
-  - inline in the message header on Windows x64, Linux x64 and macOS arm64, above the message elsewhere
+  - inline in the message header on Linux x64 and macOS arm64
 
 - MessagePopover
-  - only the plugin buttons scroll, the native ones stay put, and they scroll once wider than ten buttons instead of when the bar overflows the message
-  - tooltipText is text only, and onTooltipShow and onTooltipHide follow the pointer instead of the tooltip
+  - buttons in the hover bar on Linux x64 and macOS arm64
 
 ### Not Ported
 
