@@ -70,7 +70,7 @@ Follow along on the [**Phoenix page**](https://r9inly.github.io/r9inycord/phoeni
 | --- | --- |
 | **Windows** | ✅ Works. Every feature lands here first. |
 | **Linux** | 🟡 Partly. Plugins, settings pages and gateway events work. Message hooks, toasts and devtools aren't there yet. |
-| **macOS** | ⏳ Not yet. The loader attaches, but plugins and settings pages aren't ported. |
+| **macOS** | 🧪 Test build for Apple Silicon (M1 or newer): `r9inycord-phoenix-macos-arm64.zip`, with steps in its README. Many plugins haven't been tested on Mac yet. |
 
 ## Plugin status
 

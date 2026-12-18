@@ -61,14 +61,54 @@ jobs:
                       installer/release/R9inycord2.Phoenix.Installer.exe
                       target/release/r9inycord.dll
 
+    # Apple Silicon test build. If GitHub has no Mac free, the release still goes out with the Windows files.
+    mac:
+        runs-on: macos-latest
+        timeout-minutes: 40
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 10
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: aarch64-apple-darwin
+            - uses: Swatinem/rust-cache@v2
+            - name: Bundle plugins
+              run: pnpm --dir plugins install --frozen-lockfile && pnpm --dir plugins run bundle
+            - name: Build loader and injector
+              run: cargo build --release --target aarch64-apple-darwin -p r9inycord-loader -p r9inycord-inject
+            - name: Package
+              run: |
+                  out=target/aarch64-apple-darwin/release
+                  name=r9inycord-phoenix-macos-arm64
+                  mkdir "$name"
+                  cp "$out/libr9inycord.dylib" "$out/r9inycord-inject" "$name/"
+                  cp mac/README.md "$name/README.md"
+                  cp LICENSE NOTICE "$name/"
+                  codesign --force --sign - "$name/libr9inycord.dylib" "$name/r9inycord-inject"
+                  ditto -c -k --keepParent "$name" "$name.zip"
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: mac-files
+                  path: r9inycord-phoenix-macos-arm64.zip
+
     release:
-        needs: build
+        needs: [build, mac]
+        if: ${{ always() && needs.build.result == 'success' }}
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v4
             - uses: actions/download-artifact@v4
               with:
                   name: release-files
+            - uses: actions/download-artifact@v4
+              if: ${{ needs.mac.result == 'success' }}
+              with:
+                  name: mac-files
             - name: Publish
               env:
                   GH_TOKEN: ${{ github.token }}
@@ -80,6 +120,7 @@ jobs:
                     r9inycord-phoenix-windows.zip \
                     installer/release/R9inycord2.Phoenix.Installer.exe \
                     target/release/r9inycord.dll \
+                    $(ls r9inycord-phoenix-macos-arm64.zip 2>/dev/null) \
                     --target "$GITHUB_SHA" \
                     --title "R9inycord 2 for Phoenix $TAG" \
                     --notes "$NOTES"
