@@ -19,6 +19,7 @@ jobs:
         runs-on: ubuntu-latest
         env:
             GH_TOKEN: ${{ github.token }}
+            DISCORD: ${{ secrets.DISCORD_DEV_WEBHOOK }}
             UP: ${{ vars.UPSTREAM_REGULAR_REPO }}
             LABEL: upstream-regular
         steps:
@@ -72,6 +73,9 @@ jobs:
                     OLD=$(gh issue view "$NUM" --json body -q .body | sed -E 's/<!-- seen:[0-9a-f]{40} -->//')
                     printf '%s\n<!-- seen:%s -->\n' "$OLD" "$NEW" > /tmp/edit.md
                     gh issue edit "$NUM" --body-file /tmp/edit.md
+                    URL=$(gh issue view "$NUM" --json url -q .url)
                   else
-                    gh issue create --label "$LABEL" --title "R9inycord 2 (regular Discord): $COUNT new upstream changes" --body-file /tmp/body.md
+                    URL=$(gh issue create --label "$LABEL" --title "R9inycord 2 (regular Discord): $COUNT new upstream changes" --body-file /tmp/body.md)
                   fi
+                  .github/scripts/discord.sh "$DISCORD" "🔔 Core update for R9inycord 2" \
+                    "**$COUNT new changes.** Plugins touched: ${PLUGINS:-none}. Other files: $OTHER." "$URL"

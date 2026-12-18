@@ -72,6 +72,7 @@ jobs:
             - name: Publish
               env:
                   GH_TOKEN: ${{ github.token }}
+                  DISCORD: ${{ secrets.DISCORD_DEV_WEBHOOK }}
                   TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
                   NOTES: ${{ github.event.head_commit.message || 'Build from main' }}
               run: |
@@ -82,3 +83,5 @@ jobs:
                     --target "$GITHUB_SHA" \
                     --title "R9inycord 2 for Phoenix $TAG" \
                     --notes "$NOTES"
+                  .github/scripts/discord.sh "$DISCORD" "🧪 New Phoenix tester build: $TAG" \
+                    "$(echo "$NOTES" | head -1)" "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
