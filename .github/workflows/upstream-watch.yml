@@ -20,6 +20,7 @@ jobs:
         env:
             GH_TOKEN: ${{ github.token }}
             DISCORD: ${{ secrets.DISCORD_DEV_WEBHOOK }}
+            PING_USER: ${{ vars.DISCORD_PING_USER }}
             UP: ${{ vars.UPSTREAM_REGULAR_REPO }}
             LABEL: upstream-regular
         steps:
