@@ -124,20 +124,20 @@ pub struct Toggle {
 
 pub const ANALYTICS: Toggle = Toggle {
     key: "plugins.NoTrack.disableAnalytics",
-    label: "Block Discord Analytics",
+    label: "Stop Discord Tracking",
     default: true,
 };
 
 pub const CTRL_Q: Toggle = Toggle {
     key: "winCtrlQ",
-    label: "Register Ctrl+Q to close Discord",
+    label: "Close Discord with Ctrl+Q",
     default: false,
 };
 
 pub static TOGGLES: [Toggle; 7] = [
     Toggle {
         key: "useQuickCss",
-        label: "Enable Custom CSS",
+        label: "Use My Custom CSS",
         default: true,
     },
     Toggle {
@@ -148,17 +148,17 @@ pub static TOGGLES: [Toggle; 7] = [
     ANALYTICS,
     Toggle {
         key: "autoUpdate",
-        label: "Automatically update R9inycord 2",
+        label: "Update by Itself",
         default: true,
     },
     Toggle {
         key: "autoUpdateNotification",
-        label: "Get notified when an automatic update completes",
+        label: "Tell Me When an Update Is Ready",
         default: true,
     },
     Toggle {
         key: "enableReactDevtools",
-        label: "Enable React Developer Tools",
+        label: "Developer Tools for Plugin Makers",
         default: false,
     },
     CTRL_Q,

@@ -32,6 +32,11 @@ pub(super) const ICON: [f32; 4] = [0.0, 0.0, 0.73, 1.0];
 const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
 const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
 const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
+const GREEN: [f32; 4] = [0.39, 0.47, 0.44, 1.0];
+
+// How many plugins can be on before Discord tends to slow down.
+const PLUGIN_COUNT_GOOD: usize = 50;
+const PLUGIN_COUNT_HEAVY: usize = 80;
 
 // GPUI AlignItems / JustifyContent discriminants.
 const START: u8 = 0;
@@ -57,9 +62,9 @@ const SHOW_USERPLUGINS: &str = "show-userplugins";
 const FAVORITES_KEY: &str = "plugins.favorites";
 
 const DISABLE_ALL_ASK: Ask = Ask {
-    title: "Disable All Plugins",
-    message: "Are you sure you want to disable every non-required plugin? You may need to restart Discord.",
-    confirm: "Disable All",
+    title: "Turn Off All Plugins",
+    message: "This turns off every plugin except the ones R9inycord 2 needs. You may need to restart Discord.",
+    confirm: "Turn Off All",
     action: disable_all,
 };
 
@@ -72,27 +77,27 @@ const RESET_MODAL_ASK: Ask = Ask {
 
 const STATUSES: [Choice; 5] = [
     Choice {
-        label: "Show All",
+        label: "All Plugins",
         value: SHOW_ALL,
         icon: None,
     },
     Choice {
-        label: "Show Enabled",
+        label: "Turned On",
         value: SHOW_ENABLED,
         icon: None,
     },
     Choice {
-        label: "Show Disabled",
+        label: "Turned Off",
         value: SHOW_DISABLED,
         icon: None,
     },
     Choice {
-        label: "Show Favorites",
+        label: "Favorites",
         value: SHOW_FAVORITES,
         icon: None,
     },
     Choice {
-        label: "Show UserPlugins",
+        label: "Plugins You Added",
         value: SHOW_USERPLUGINS,
         icon: None,
     },
@@ -902,7 +907,7 @@ fn grid(
     };
     page = g.child(page, g.text(&heading, 16.0, 600.0, TEXT));
     if visible.is_empty() {
-        return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
+        return g.child(page, g.text("No plugins match your search.", 14.0, 0.0, MUTED));
     }
     let total_rows = visible.len().div_ceil(2);
     let (start_row, end_row) = if !required && total_rows > VIRTUALIZE_THRESHOLD_ROWS {
@@ -940,24 +945,61 @@ fn grid(
     g.child(page, list)
 }
 
+// Green, amber or red box that says how many plugins are on and whether that
+// may slow Discord down.
+fn load_notice(g: &Gpui, count: usize) -> Div {
+    let (icon, color, message) = if count <= PLUGIN_COUNT_GOOD {
+        (
+            "icons/CheckmarkLargeBold.svg",
+            GREEN,
+            format!(
+                "{count} of {PLUGIN_COUNT_GOOD} recommended plugins on. Discord should run smoothly. Keeping it at {PLUGIN_COUNT_GOOD} or fewer helps avoid lag."
+            ),
+        )
+    } else if count <= PLUGIN_COUNT_HEAVY {
+        (
+            "icons/Warning.svg",
+            YELLOW,
+            format!(
+                "{count} plugins on, more than the {PLUGIN_COUNT_GOOD} we recommend. Discord may start slower or feel a bit laggy. Turn off plugins you don't use, using the Turned On filter below to find them."
+            ),
+        )
+    } else {
+        (
+            "icons/Warning.svg",
+            RED,
+            format!(
+                "{count} plugins on, that's a lot. Past {PLUGIN_COUNT_HEAVY}, Discord can lag, load slowly or freeze. We recommend {PLUGIN_COUNT_GOOD} or fewer. Use the Turned On filter below and turn off the ones you don't need."
+            ),
+        )
+    };
+    let text = g.rich_text(&[(message.as_str(), None)], 14.0, color, |_| {});
+    g.notice(icon, color, text)
+}
+
 fn management(g: &Gpui, enabled: usize) -> Div {
     let card = g.card(4.0, 16.0, SURFACE, true);
     if RESTART.load(Ordering::Relaxed) {
-        let card = g.child(card, g.text("Restart required!", 16.0, 600.0, TEXT));
+        let card = g.child(card, g.text("Restart to finish", 16.0, 600.0, TEXT));
         let card = g.child(
             card,
-            g.text("Restart now to apply new plugins and their settings", 14.0, 0.0, MUTED),
+            g.text(
+                "Some plugins you turned on or off only change after Discord restarts.",
+                14.0,
+                0.0,
+                MUTED,
+            ),
         );
         return g.child(
             card,
-            g.button(row(g, 0.0, START), "Restart", PRIMARY, relaunch::request),
+            g.button(row(g, 0.0, START), "Restart Discord", PRIMARY, relaunch::request),
         );
     }
-    let card = g.child(card, g.text("Plugin Management", 16.0, 600.0, TEXT));
+    let card = g.child(card, g.text("Your Plugins", 16.0, 600.0, TEXT));
     let card = g.child(
         card,
         g.text(
-            "Press the cog wheel or info icon to get more info on a plugin",
+            "Use the switch to turn a plugin on or off. Click the info icon to see what a plugin does.",
             14.0,
             0.0,
             MUTED,
@@ -966,7 +1008,7 @@ fn management(g: &Gpui, enabled: usize) -> Div {
     let card = g.child(
         card,
         g.text(
-            "Plugins with a cog wheel have settings you can modify!",
+            "Plugins with a cog wheel have their own settings you can change.",
             14.0,
             0.0,
             MUTED,
@@ -978,7 +1020,7 @@ fn management(g: &Gpui, enabled: usize) -> Div {
     let disable = g
         .confirm_button(
             || row(g, 0.0, FLEX_END),
-            "Disable All Plugins",
+            "Turn Off All Plugins",
             DANGER,
             SMALL,
             None,
@@ -987,8 +1029,8 @@ fn management(g: &Gpui, enabled: usize) -> Div {
         )
         .unwrap_or_else(|| {
             let label = match ARMED_DISABLE.load(Ordering::Relaxed) {
-                true => "Confirm Disable All",
-                false => "Disable All Plugins",
+                true => "Click Again to Turn Off All",
+                false => "Turn Off All Plugins",
             };
             g.button_with(
                 row(g, 0.0, FLEX_END),
@@ -1845,11 +1887,19 @@ pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
     *MODAL_PLUGIN.lock().unwrap_or_else(|err| err.into_inner()) = Some(plugin.name);
     let mut about = g.child(g.stack(8.0), g.text(plugin.description, 16.0, 0.0, TEXT));
     if plugin.required {
-        about = g.child(about, g.text("This plugin is required.", 14.0, 0.0, MUTED));
+        about = g.child(
+            about,
+            g.text("R9inycord 2 needs this plugin, so it stays on.", 14.0, 0.0, MUTED),
+        );
     } else if plugin.restart_needed {
         about = g.child(
             about,
-            g.text("Changes to this plugin need a restart.", 14.0, 0.0, MUTED),
+            g.text(
+                "Turning this plugin on or off needs a Discord restart.",
+                14.0,
+                0.0,
+                MUTED,
+            ),
         );
     }
     let mut badges = g.style(row(g, 6.0, START), |style| {
@@ -1867,7 +1917,7 @@ pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
         badges = g.child(badges, chip(g, "R9inycord 2"));
     }
     if plugin.required {
-        badges = g.child(badges, chip(g, "Required"));
+        badges = g.child(badges, chip(g, "Always On"));
     }
     for tag in plugin.tags {
         badges = g.child(badges, chip(g, tag));
@@ -2147,13 +2197,13 @@ pub fn render(g: &Gpui) -> Div {
     }
     let page = g.child(g.stack(16.0), management(g, enabled + user_enabled));
     let user_tile = if user == 0 {
-        tile(g, &[("Total Userplugins", count(0))])
+        tile(g, &[("Plugins You Added", count(0))])
     } else {
         tile(
             g,
             &[
-                ("Enabled Userplugins", count(user_enabled)),
-                ("Total Userplugins", count(user)),
+                ("Your Plugins On", count(user_enabled)),
+                ("Plugins You Added", count(user)),
             ],
         )
     };
@@ -2162,19 +2212,20 @@ pub fn render(g: &Gpui) -> Div {
         tile(
             g,
             &[
-                ("Enabled Plugins", count(enabled)),
-                ("Total Plugins", count(stock_total)),
+                ("Plugins On", count(enabled)),
+                ("Plugins Available", count(stock_total)),
             ],
         ),
         user_tile,
     );
     let page = g.child(page, stats);
+    let page = g.child(page, load_notice(g, enabled + user_enabled));
     let page = g.child(page, ui_elements_button(g));
     let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();
     let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
     let picked = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
     let filtered = !search.is_empty() || status != SHOW_ALL || !picked.is_empty();
-    let mut filter_header = g.child(row(g, 8.0, SPACE_BETWEEN), g.text("Filters", 16.0, 600.0, TEXT));
+    let mut filter_header = g.child(row(g, 8.0, SPACE_BETWEEN), g.text("Find Plugins", 16.0, 600.0, TEXT));
     if filtered {
         filter_header = g.button_with(
             filter_header,
@@ -2192,7 +2243,7 @@ pub fn render(g: &Gpui) -> Div {
         || g.div(),
         "plugin-search",
         &search,
-        "Search for a plugin...",
+        "Search plugins by name or what they do...",
         |_, text| {
             *SEARCH.lock().unwrap_or_else(|err| err.into_inner()) = text.to_owned();
             super::super::reset_outer_scroll();
@@ -2208,7 +2259,7 @@ pub fn render(g: &Gpui) -> Div {
             *STATUS.lock().unwrap_or_else(|err| err.into_inner()) = status;
             super::super::reset_outer_scroll();
         }),
-        g.select_many("plugin-tags", tags, &picked, "Filter by Tags", |tag| {
+        g.select_many("plugin-tags", tags, &picked, "Filter by category", |tag| {
             let mut tags = TAGS.lock().unwrap_or_else(|err| err.into_inner());
             match tags.iter().position(|&picked| picked == tag) {
                 Some(index) => {
@@ -2252,7 +2303,7 @@ pub fn render(g: &Gpui) -> Div {
     g.center(grid(
         g,
         page,
-        "Required Plugins",
+        "Always On",
         true,
         &snap,
         &search_lower,

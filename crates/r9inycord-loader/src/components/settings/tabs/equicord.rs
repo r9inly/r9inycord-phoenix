@@ -94,8 +94,18 @@ fn open_source() {
     open(OsStr::new(super::REPO_URL));
 }
 
+fn open_support() {
+    open(OsStr::new("https://discord.gg/uW4RAu6JWV"));
+}
+
+fn open_website() {
+    open(OsStr::new("https://r9inly.github.io/r9inycord/"));
+}
+
 fn contributors() {
-    open(OsStr::new("https://github.com/r9inly/r9inycord-phoenix/graphs/contributors"));
+    open(OsStr::new(
+        "https://github.com/r9inly/r9inycord-phoenix/graphs/contributors",
+    ));
 }
 
 fn dismiss_top_notice(_: &'static str) {
@@ -129,7 +139,7 @@ fn clear_notification_log() {
 
 const CLEAR_LOG: Ask = Ask {
     title: "Are you sure?",
-    message: "This will permanently remove every notification in the log. This action cannot be undone.",
+    message: "This removes every notification in Past Notifications for good. You can't undo this.",
     confirm: "Do it!",
     action: clear_notification_log,
 };
@@ -181,14 +191,14 @@ fn notification_log_modal(g: &Gpui, _: &str) -> Div {
     let clear = g
         .confirm_button(
             || g.div(),
-            "Clear Notification Log",
+            "Clear Past Notifications",
             2,
             1,
             None,
             list.is_empty(),
             &CLEAR_LOG,
         )
-        .unwrap_or_else(|| g.button(g.div(), "Clear Notification Log", 2, clear_notification_log));
+        .unwrap_or_else(|| g.button(g.div(), "Clear Past Notifications", 2, clear_notification_log));
     let body = g.child(g.stack(12.0), g.child(actions, clear));
     if list.is_empty() {
         return g.child(body, g.text("No notifications yet", 14.0, 0.0, MUTED));
@@ -255,7 +265,7 @@ fn notification_log_modal(g: &Gpui, _: &str) -> Div {
 }
 
 pub fn open_notification_log() {
-    open_custom_view_modal("Notification Log", MODAL_SIZE_MD, notification_log_modal);
+    open_custom_view_modal("Past Notifications", MODAL_SIZE_MD, notification_log_modal);
 }
 
 fn set_notification_style(val: &'static str) {
@@ -308,7 +318,7 @@ fn notification_settings(g: &Gpui) -> Div {
             set_notification_style as fn(&'static str),
         ),
         (
-            "Notification Position",
+            "Where Pop-ups Appear",
             "eq-notif-position",
             POSITION_CHOICES.as_slice(),
             current("notifications.position", "bottom-right"),
@@ -323,8 +333,8 @@ fn notification_settings(g: &Gpui) -> Div {
         notif,
         g.switch_row(
             "notifications.missed",
-            "Missed Notification Count",
-            "When refocusing discord a notification will popup with how you missed",
+            "Missed Notifications",
+            "When you come back to Discord, show how many notifications you missed",
             settings_model::get_or("notifications.missed", true),
             set_missed,
         ),
@@ -339,7 +349,7 @@ fn notification_settings(g: &Gpui) -> Div {
     notif = g.child(
         notif,
         g.text(
-            &format!("Notification Timeout: {:.2}s", timeout / 1000.0),
+            &format!("How Long Pop-ups Stay: {:.2}s", timeout / 1000.0),
             14.0,
             600.0,
             TEXT,
@@ -347,7 +357,7 @@ fn notification_settings(g: &Gpui) -> Div {
     );
     notif = g.child(
         notif,
-        g.text("Set to 0s to never automatically time out", 13.0, 0.0, MUTED),
+        g.text("Set to 0s to keep pop-ups until you close them.", 13.0, 0.0, MUTED),
     );
     let marks = TIMEOUT_MARKERS.map(|millis| (millis, format!("{}s", millis / 1000.0)));
     notif = g.child(
@@ -371,7 +381,12 @@ fn notification_settings(g: &Gpui) -> Div {
     };
     notif = g.child(
         notif,
-        g.text(&format!("Notification Log Limit: {}", shown(limit)), 14.0, 600.0, TEXT),
+        g.text(
+            &format!("Past Notifications to Keep: {}", shown(limit)),
+            14.0,
+            600.0,
+            TEXT,
+        ),
     );
     let marks = LOG_LIMIT_MARKERS.map(|limit| (limit, shown(limit)));
     g.child(
@@ -397,17 +412,17 @@ fn open_notification_settings() {
 
 const STYLE_CHOICES: [Choice; 3] = [
     Choice {
-        label: "Only use Desktop notifications when Discord is not focused",
+        label: "Desktop notifications only when Discord isn't open in front",
         value: "not-focused",
         icon: None,
     },
     Choice {
-        label: "Always use Desktop notifications",
+        label: "Always use desktop notifications",
         value: "always",
         icon: None,
     },
     Choice {
-        label: "Always use R9inycord 2 notifications",
+        label: "Always use R9inycord 2 pop-ups",
         value: "never",
         icon: None,
     },
@@ -445,9 +460,7 @@ pub fn render(g: &Gpui) -> Div {
             (true, true) => {
                 "All Vencord users can see your Vencord donor badge, and R9inycord 2 users can see your R9inycord 2 donor badge. To change your Vencord donor badge, contact @vending.machine. For your R9inycord 2 donor badge, make a ticket in R9inycord 2's server."
             }
-            (false, true) => {
-                "Thank you for supporting R9inycord 2!"
-            }
+            (false, true) => "Thank you for supporting R9inycord 2!",
             _ => {
                 "All R9inycord 2 users can see your badge! You can manage your perks by making a ticket in R9inycord 2's server."
             }
@@ -463,7 +476,7 @@ pub fn render(g: &Gpui) -> Div {
         g.child(
             support,
             g.card_text(
-                "Enjoying R9inycord 2? Check it out on GitHub and give it a star!",
+                "Enjoying R9inycord 2? Give it a star on GitHub, get help in the support server, or check the website for news and downloads.",
                 14.0,
                 false,
                 false,
@@ -477,38 +490,39 @@ pub fn render(g: &Gpui) -> Div {
             None,
             &[
                 ("\u{2003}\u{2002}GitHub", artwork::GITHUB, 45.0, open_source),
+                (
+                    "\u{2003}\u{2002}Support Server",
+                    "icons/CircleInformation.svg",
+                    104.0,
+                    open_support,
+                ),
+                ("\u{2003}\u{2002}Website", "icons/Link.svg", 58.0, open_website),
             ],
         ),
     );
 
     let actions = g.stack(10.0);
-    let actions = g.child(
-        actions,
-        text(
-            "Quick Actions",
-            "Common actions you might want to perform. These shortcuts give you quick access to frequently used features without navigating through menus.",
-        ),
-    );
+    let actions = g.child(actions, text("Shortcuts", "One click to the things you use most."));
     let action_card = g.card(0.0, 6.0, SURFACE, true);
     let action_grid = g.action_grid(
         3,
         &[
             (
-                "\u{2003}\u{2002}Notification Log",
+                "\u{2003}\u{2002}Past Notifications",
                 "icons/Paper.svg",
-                96.0,
+                112.0,
                 open_notification_log,
             ),
             (
-                "\u{2003}\u{2002}Edit QuickCSS",
+                "\u{2003}\u{2002}Edit Custom CSS",
                 artwork::PAINTBRUSH,
-                88.0,
+                98.0,
                 open_quick_css,
             ),
             (
-                "\u{2003}\u{2002}Relaunch Discord",
+                "\u{2003}\u{2002}Restart Discord",
                 artwork::RESTART,
-                101.0,
+                100.0,
                 relaunch::request,
             ),
             (
@@ -517,7 +531,12 @@ pub fn render(g: &Gpui) -> Div {
                 120.0,
                 open_settings_folder,
             ),
-            ("\u{2003}\u{2002}View Source Code", artwork::GITHUB, 107.0, open_source),
+            (
+                "\u{2003}\u{2002}R9inycord 2 on GitHub",
+                artwork::GITHUB,
+                132.0,
+                open_source,
+            ),
         ],
     );
     let actions = g.child(actions, g.child(action_card, action_grid));
@@ -526,17 +545,17 @@ pub fn render(g: &Gpui) -> Div {
     let client = g.child(
         client,
         text(
-            "Client Settings",
-            "Configure how R9inycord 2 behaves and integrates with Discord. These settings affect the Discord client's appearance and behavior.",
+            "Discord Window & App",
+            "Change how the Discord app looks and behaves. Some settings apply after Discord restarts.",
         ),
     );
     let settings_hint = g.rich_text(
         &[
             (
-                "You can customize where this settings section appears in Discord's settings menu by configuring the",
+                "Want these R9inycord 2 pages somewhere else in Discord's settings menu? Move them with the",
                 None,
             ),
-            ("Settings Plugin.", Some("Settings")),
+            ("Settings plugin.", Some("Settings")),
         ],
         14.0,
         BLUE,
@@ -547,8 +566,8 @@ pub fn render(g: &Gpui) -> Div {
         client,
         g.switch_row(
             "useQuickCss",
-            "Enable Custom CSS",
-            "Apply your configured QuickCSS",
+            "Use My Custom CSS",
+            "Turns on the CSS you wrote, so your own style changes show up in Discord.",
             settings_model::get("useQuickCss"),
             toggle_quick_css,
         ),
@@ -558,7 +577,7 @@ pub fn render(g: &Gpui) -> Div {
         g.switch_row(
             ANALYTICS.key,
             ANALYTICS.label,
-            "Block Discord's tracking analytics",
+            "Stops Discord from collecting data about what you click and do in the app.",
             settings_model::get(ANALYTICS.key),
             set_restartable,
         ),
@@ -570,7 +589,7 @@ pub fn render(g: &Gpui) -> Div {
             g.switch_row(
                 CTRL_Q.key,
                 CTRL_Q.label,
-                "Alternative to Alt+F4",
+                "Adds Ctrl+Q as a shortcut to fully close Discord, like Alt+F4.",
                 settings_model::get(CTRL_Q.key),
                 set_restartable,
             ),
@@ -579,9 +598,9 @@ pub fn render(g: &Gpui) -> Div {
     if RESTART.load(Ordering::Relaxed) {
         let banner = g.child(
             g.card(6.0, 12.0, SURFACE, true),
-            g.text("Restart required to apply client settings.", 16.0, 600.0, TEXT),
+            g.text("Restart Discord to finish applying your changes.", 16.0, 600.0, TEXT),
         );
-        let banner = g.child(banner, g.button(g.div(), "Restart Now", 0, relaunch::request));
+        let banner = g.child(banner, g.button(g.div(), "Restart Discord", 0, relaunch::request));
         client = g.child(client, banner);
     }
 
@@ -653,7 +672,7 @@ pub fn render(g: &Gpui) -> Div {
         notif,
         text(
             "Notification Settings",
-            "Configure how R9inycord 2 displays and logs notifications.",
+            "Pop-ups that R9inycord 2 plugins send you. Your normal Discord notifications aren't changed here.",
         ),
     );
     let notif = g.child(notif, notification_settings(g));
