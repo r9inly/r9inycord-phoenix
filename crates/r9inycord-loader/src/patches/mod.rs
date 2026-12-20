@@ -33,6 +33,8 @@ pub(crate) mod locate;
 #[cfg(target_os = "macos")]
 pub mod macos_appkit;
 pub mod message_alerts;
+#[cfg(any(windows, target_os = "macos", test))]
+pub mod local_delete;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod messages;
 pub mod mic_loopback_tester;
