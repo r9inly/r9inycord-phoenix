@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-886bbf?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-2e2e30?style=flat-square)](#platforms)
 
-[**Website**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Download the tester build**](#install) · [**Coming soon**](#coming-soon) · [**Plugin status**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Regular Discord version**](https://github.com/r9inly/r9inycord-2)
+[**Website**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Download the tester build**](#install) · [**Coming soon**](#coming-soon) · [**Plugin status**](https://r9inly.github.io/r9inycord/phoenix.html) · [**Support server**](https://discord.gg/uW4RAu6JWV) · [**Regular Discord version**](https://github.com/r9inly/r9inycord-2)
 
 </div>
 

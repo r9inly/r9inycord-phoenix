@@ -120,7 +120,7 @@ const PAGE_LABELS: [(&str, &str, &str); 7] = [
     ("Plugins", "DESKTOP_EQUICORD_PLUGINS", "icons/PuzzlePiece.svg"),
     ("Themes", "DESKTOP_EQUICORD_THEMES", "icons/PaintPalette.svg"),
     ("Updates", "DESKTOP_EQUICORD_UPDATER", "icons/Download.svg"),
-    ("Changelog", "DESKTOP_EQUICORD_CHANGELOG", "icons/Paper.svg"),
+    ("What's New", "DESKTOP_EQUICORD_CHANGELOG", "icons/Paper.svg"),
     (
         "Backup & Restore",
         "DESKTOP_EQUICORD_BACKUP_RESTORE",

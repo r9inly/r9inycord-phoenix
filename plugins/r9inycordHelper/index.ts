@@ -6,11 +6,11 @@ import { definePluginSettings, Settings } from "@api/Settings";
 import { ChannelStore, GuildStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
-import { openChannel, relaunch, showToast } from "@utils/native";
+import { openExternal, relaunch, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const GUILD_ID = "1173279886065029291";
-const SUPPORT_CHANNEL_ID = "1297590739911573585";
+const R9_SUPPORT_INVITE = "https://discord.gg/uW4RAu6JWV";
 const EQUIBOT_USER_ID = "1243063117852835941";
 const VC_SUPPORT_CHANNEL_IDS = new Set(["1026515880080842772", "1345457031426871417"]);
 const UNOFFICIAL_GUILD_ID = "1547592274576285768";
@@ -109,7 +109,7 @@ definePlugin({
                                 type: "switch",
                                 id: `card-${link.name}`,
                                 label: name ?? link.name,
-                                description: name ? plugins[name].description : link.description || "This plugin is not on this version of Equicord. Try updating!",
+                                description: name ? plugins[name].description : link.description || "This plugin isn't in your version of R9inycord 2. Try updating!",
                                 value: !!name && isPluginEnabled(name),
                                 disabled: !name || isPluginRequired(name),
                                 action: `card:${name}`,
@@ -194,11 +194,11 @@ definePlugin({
         if (!dismissedVcWarning && VC_SUPPORT_CHANNEL_IDS.has(channelId)) {
             dismissedVcWarning = true;
             confirmAction({
-                title: "Vencord Support Channel Warning",
-                body: "Before asking for help. Check updates and if this issue is actually caused by R9inycord 2!",
-                confirmText: "R9inycord 2 Support",
+                title: "Is this an R9inycord 2 problem?",
+                body: "This support channel isn't run by R9inycord 2, so they can't help with R9inycord 2 plugins or themes. Our support server can.\n\nMake sure you're on the latest update first.",
+                confirmText: "Go to R9inycord 2 support",
                 onConfirm() {
-                    openChannel?.(SUPPORT_CHANNEL_ID, GUILD_ID);
+                    openExternal?.(R9_SUPPORT_INVITE);
                 },
             });
         }

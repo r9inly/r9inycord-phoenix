@@ -98,7 +98,7 @@ const settings = definePluginSettings({
             };
         },
         onAction(action: string) {
-            if (action === "test") forward("Hello from Equicord!", "This is a test notification!");
+            if (action === "test") forward("Hello from R9inycord 2!", "This is a test notification!");
         },
     },
 });

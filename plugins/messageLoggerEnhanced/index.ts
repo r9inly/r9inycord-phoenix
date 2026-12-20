@@ -958,7 +958,7 @@ const settings = definePluginSettings({
             return { type: "button", id: "mle-img-dir", label: "Open Image Cache Folder", icon: "icons/Folder.svg", variant: "secondary", action: "open-img-dir" };
         },
         onAction(action: string) {
-            if (action === "open-img-dir") showToast?.("Image cache is managed in the Equicord data directory.", "info");
+            if (action === "open-img-dir") showToast?.("Image cache is kept in the R9inycord 2 data folder.", "info");
         },
     },
     clearLogs: {
