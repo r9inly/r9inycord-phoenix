@@ -9983,3 +9983,45 @@ fn prepare_option_fills_display_names_down_to_the_choices() {
     assert_eq!(command["options"][1]["displayName"], json!("message"));
     rig.disable("PrepareOptionTest");
 }
+
+#[test]
+fn disable_call_idle_keeps_you_in_your_channel_instead_of_the_afk_channel() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("DisableCallIdle");
+    let ready = json!({
+            "user": { "id": "100" },
+            "guilds": [{
+                "id": "g1",
+                "afk_channel_id": "afk",
+                "channels": [
+                    { "id": "vc1", "name": "Lounge", "type": 2 },
+                    { "id": "vc2", "name": "Games", "type": 2 },
+                    { "id": "afk", "name": "AFK", "type": 2 }
+                ],
+                "voice_states": [{ "user_id": "100", "channel_id": "vc1" }]
+            }]
+    })
+    .to_string();
+    crate::api::state::ingest("READY", &ready);
+    rig.after("READY", &ready);
+
+    let to_afk = json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": { "guild_id": "g1", "channel_id": "afk", "self_mute": false, "self_deaf": false } }).to_string();
+    let Some(Verdict::Replace(kept)) = rig.before("equicord:out:VOICE_STATE_UPDATE", &to_afk) else {
+        panic!("DisableCallIdle should keep you out of the AFK channel");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()["d"]["channel_id"], "vc1");
+
+    let to_other = json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": { "guild_id": "g1", "channel_id": "vc2", "self_mute": false, "self_deaf": false } }).to_string();
+    let other_channel = |verdict: Option<Verdict>, input: &str| match verdict {
+        Some(Verdict::Replace(out)) => serde_json::from_str::<Value>(&out).unwrap()["d"]["channel_id"].clone(),
+        Some(Verdict::Drop) => panic!("DisableCallIdle should never drop a voice update"),
+        _ => serde_json::from_str::<Value>(input).unwrap()["d"]["channel_id"].clone(),
+    };
+    assert_eq!(other_channel(rig.before("equicord:out:VOICE_STATE_UPDATE", &to_other), &to_other), "vc2");
+
+    let leave = json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": { "guild_id": "g1", "channel_id": null, "self_mute": false, "self_deaf": false } }).to_string();
+    assert_eq!(other_channel(rig.before("equicord:out:VOICE_STATE_UPDATE", &leave), &leave), Value::Null);
+
+    rig.disable("DisableCallIdle");
+}

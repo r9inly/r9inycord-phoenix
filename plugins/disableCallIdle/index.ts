@@ -1,10 +1,38 @@
 import { sendGatewayPayload } from "@api/Gateway";
-import { PresenceStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PresenceStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
 let trackedVoiceChannelId: string | null = null;
 let keepAliveTimer: number | null = null;
+
+function currentVoiceChannelId(): string | null {
+    const me = UserStore.getCurrentUser();
+    const fromStore = me?.id ? VoiceStateStore.getVoiceStateForUser(me.id)?.channel_id : null;
+    return typeof fromStore === "string" ? fromStore : trackedVoiceChannelId;
+}
+
+// When you go idle in a server call, Phoenix moves you to the server's AFK
+// channel itself by sending a voice state update with the AFK channel. This
+// keeps you in the channel you were in instead. Joining the AFK channel when
+// you're not in a call still works, and so does leaving.
+function afkChannelFor(guildId: string | null | undefined): string | null {
+    if (!guildId) return null;
+    const afk = GuildStore.getGuild(String(guildId))?.afk_channel_id;
+    return afk ? String(afk) : null;
+}
+
+function isAfkMove(data: Record<string, any>): string | null {
+    const target = typeof data?.channel_id === "string" ? data.channel_id : null;
+    if (!target) return null;
+    const guildId = data.guild_id ?? ChannelStore.getChannel(target)?.guild_id;
+    if (afkChannelFor(guildId) !== target) return null;
+    const current = currentVoiceChannelId();
+    if (!current || current === target) return null;
+    const currentGuild = ChannelStore.getChannel(current)?.guild_id;
+    if (currentGuild && String(currentGuild) !== String(guildId)) return null;
+    return current;
+}
 
 function isInVoice(): boolean {
     const me = UserStore.getCurrentUser();
@@ -68,6 +96,15 @@ definePlugin({
     },
 
     gatewaySendBefore: {
+        VOICE_STATE_UPDATE(d: Record<string, any>) {
+            if (!d || typeof d !== "object") return;
+            const stayIn = isAfkMove(d);
+            if (!stayIn) return;
+            // Ask to stay in the current channel instead of moving to AFK, so
+            // Discord and Phoenix both keep you where you were.
+            d.channel_id = stayIn;
+            return d;
+        },
         PRESENCE_UPDATE(d: Record<string, any>) {
             if (!d || typeof d !== "object") return;
             if (isInVoice() && (d.afk === true || d.status === "idle")) {

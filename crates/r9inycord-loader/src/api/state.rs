@@ -535,6 +535,8 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         "name": field("name").and_then(Value::as_str).unwrap_or_default(),
         "icon": field("icon").cloned().unwrap_or(Value::Null),
         "owner_id": field("owner_id").cloned().unwrap_or(Value::Null),
+        "afk_channel_id": field("afk_channel_id").cloned().unwrap_or(Value::Null),
+        "afk_timeout": field("afk_timeout").cloned().unwrap_or(Value::Null),
         "features": field("features").cloned().unwrap_or_else(|| json!([])),
         "roles": array_field("roles"),
         "emojis": array_field("emojis"),
