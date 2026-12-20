@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use crate::utils::flow;
 use crate::utils::image::Image;
-use crate::utils::ops::Op;
+use crate::utils::ops::{Op, Target};
 
 const DELETE_METHOD: u8 = 4;
 
@@ -133,5 +133,72 @@ mod tests {
         assert!((0x80..=0x240).contains(&(to - from)));
         // The Windows hook needs the function to take its three arguments as the detour does.
         crate::patches::locate::x86_entry(&image, addr, 3).expect("forwards (client, channel_id, message_id)");
+        let store_remove = super::locate_store_remove(&image, addr).expect("store removal");
+        let inline = super::locate_inline_deletes(&image, addr, store_remove);
+        println!(
+            "PE store removal at {:#x}, inline deletes at {:x?}",
+            store_remove - image.base,
+            inline.iter().map(|s| s - image.base).collect::<Vec<_>>()
+        );
+        assert!(!inline.is_empty(), "the pending queue's copies should be found");
+        assert!(
+            inline
+                .iter()
+                .all(|&s| image.function_bounds(s) == image.function_bounds(inline[0]))
+        );
     }
+}
+
+/// The call inside `delete_message_locally` that gets its three arguments unchanged: the store removal.
+pub(crate) fn locate_store_remove(image: &Image, local_delete: usize) -> Result<usize, String> {
+    let (start, end) = image
+        .function_bounds(local_delete)
+        .ok_or("local delete has no bounds")?;
+    flow::walk(image, start, end, |insn, state| {
+        if let Op::Call(Target::Direct(target)) = insn.op
+            && (0..3u8).all(|n| state.argument(n as usize) == flow::Value::Argument(n))
+        {
+            return ControlFlow::Break(target);
+        }
+        ControlFlow::Continue(())
+    })
+    .ok_or_else(|| "messages: store removal not found".to_owned())
+}
+
+/// Copies of `delete_message_locally` built into other functions, such as the queue that
+/// finishes pending edits and deletes: direct calls to the store removal that sit just after a
+/// store of 0xb and just before a store of 9, the same steps the function itself takes.
+pub(crate) fn locate_inline_deletes(image: &Image, local_delete: usize, store_remove: usize) -> Vec<usize> {
+    let mut by_function = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
+    for site in image.call_refs(store_remove) {
+        let Some(bounds) = image.function_bounds(site) else {
+            continue;
+        };
+        if bounds.0 == local_delete {
+            continue;
+        }
+        by_function.entry(bounds).or_default().push(site);
+    }
+    let mut found = Vec::new();
+    for ((from, to), sites) in by_function {
+        let mut stores = Vec::new();
+        flow::walk::<()>(image, from, to, |insn, state| {
+            if let Op::Store { src, .. } = insn.op
+                && let flow::Value::Constant(value) = state.operand(src)
+                && (value == 0xb || value == 9)
+            {
+                stores.push((insn.at, value));
+            }
+            ControlFlow::Continue(())
+        });
+        for site in sites {
+            let before = stores.iter().any(|&(at, v)| v == 0xb && at < site && site - at <= 0x80);
+            let after = stores.iter().any(|&(at, v)| v == 9 && at > site && at - site <= 0x60);
+            if before && after {
+                found.push(site);
+            }
+        }
+    }
+    found.sort_unstable();
+    found
 }

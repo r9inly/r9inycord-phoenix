@@ -32,6 +32,8 @@ static POST_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
 static SEND_BYTES: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_DELETE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_arch = "aarch64"))]
+static STORE_REMOVE: AtomicUsize = AtomicUsize::new(0);
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
@@ -680,8 +682,9 @@ fn post_poll(
     Ok((start, lookup, index, channel, nonce))
 }
 
-extern "C-unwind" fn local_delete_detour(client: usize, channel_id: u64, message_id: u64) {
-    let keep = catch_unwind(AssertUnwindSafe(|| {
+// Asks the plugins (MessageLogger) whether to keep a message you deleted instead of removing it.
+fn plugins_keep_deleted(channel_id: u64, message_id: u64) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
         let data = json!({
             "channelId": channel_id.to_string(),
             "id": message_id.to_string(),
@@ -691,13 +694,28 @@ extern "C-unwind" fn local_delete_detour(client: usize, channel_id: u64, message
             Some(Verdict::Drop)
         )
     }))
-    .unwrap_or(false);
-    if keep {
+    .unwrap_or(false)
+}
+
+extern "C-unwind" fn local_delete_detour(client: usize, channel_id: u64, message_id: u64) {
+    if plugins_keep_deleted(channel_id, message_id) {
         return;
     }
     let original: extern "C-unwind" fn(usize, u64, u64) =
         unsafe { std::mem::transmute(LOCAL_DELETE.load(Ordering::Acquire)) };
     original(client, channel_id, message_id);
+}
+
+// The pending edit and delete queue has its own copies of delete_message_locally. Their call to
+// the store removal goes through here, so a kept message stays in the channel there too.
+#[cfg(not(target_arch = "aarch64"))]
+extern "C-unwind" fn inline_delete_relay(client: usize, channel_id: u64, message_id: u64) {
+    if plugins_keep_deleted(channel_id, message_id) {
+        return;
+    }
+    let remove: extern "C-unwind" fn(usize, u64, u64) =
+        unsafe { std::mem::transmute(STORE_REMOVE.load(Ordering::Acquire)) };
+    remove(client, channel_id, message_id);
 }
 
 pub fn install(image: &Image) -> String {
@@ -749,8 +767,33 @@ pub fn install(image: &Image) -> String {
     if let Err((_, err)) = unsafe { Hook::install_all(&hooks) } {
         return format!("messages: {err}");
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let inline_deletes = local_delete
+        .and_then(|at| {
+            super::local_delete::locate_store_remove(image, at)
+                .ok()
+                .map(|remove| (at, remove))
+        })
+        .map_or(0, |(at, remove)| {
+            STORE_REMOVE.store(remove, Ordering::Release);
+            super::local_delete::locate_inline_deletes(image, at, remove)
+                .into_iter()
+                .filter(|&site| {
+                    crate::utils::hook::replace_direct_call(
+                        image,
+                        site,
+                        remove,
+                        inline_delete_relay as *const () as usize,
+                        || Ok(()),
+                    )
+                    .is_ok()
+                })
+                .count()
+        });
+    #[cfg(target_arch = "aarch64")]
+    let inline_deletes = 0usize;
     let del_suffix = local_delete
-        .map(|a| format!(" (local_delete={:#x})", a - image.base))
+        .map(|a| format!(" (local_delete={:#x}, {inline_deletes} queued)", a - image.base))
         .unwrap_or_default();
     match edits {
         Ok(_) => format!(
