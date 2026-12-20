@@ -13,8 +13,25 @@ on:
 permissions:
     contents: write
 
+env:
+    TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
+
 jobs:
+    # Files go straight onto a draft release instead of GitHub's limited build storage.
+    draft:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Create the draft release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  NOTES: ${{ github.event.head_commit.message || 'Build from main' }}
+              run: |
+                  gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+                  gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+                    --title "R9inycord 2 for Phoenix $TAG" --notes "$NOTES"
+
     build:
+        needs: draft
         runs-on: windows-latest
         steps:
             - uses: actions/checkout@v4
@@ -40,8 +57,6 @@ jobs:
                   7z a r9inycord-phoenix-windows.zip r9inycord-phoenix-windows
             - name: Stage installer payload
               shell: bash
-              env:
-                  TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
               run: |
                   mkdir -p installer/payload
                   cp target/release/r9inycord.dll installer/payload/
@@ -53,16 +68,19 @@ jobs:
             - name: Build Windows installer
               working-directory: installer
               run: npx electron-builder --win portable --publish never
-            - uses: actions/upload-artifact@v4
-              with:
-                  name: release-files
-                  path: |
-                      r9inycord-phoenix-windows.zip
-                      installer/release/R9inycord2.Phoenix.Installer.exe
-                      target/release/r9inycord.dll
+            - name: Upload to the release
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
+                    r9inycord-phoenix-windows.zip \
+                    installer/release/R9inycord2.Phoenix.Installer.exe \
+                    target/release/r9inycord.dll
 
     # Apple Silicon test build. If GitHub has no Mac free, the release still goes out with the Windows files.
     mac:
+        needs: draft
         runs-on: macos-latest
         timeout-minutes: 40
         steps:
@@ -91,10 +109,10 @@ jobs:
                   cp LICENSE NOTICE "$name/"
                   codesign --force --sign - "$name/libr9inycord.dylib" "$name/r9inycord-inject"
                   ditto -c -k --keepParent "$name" "$name.zip"
-            - uses: actions/upload-artifact@v4
-              with:
-                  name: mac-files
-                  path: r9inycord-phoenix-macos-arm64.zip
+            - name: Upload to the release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber r9inycord-phoenix-macos-arm64.zip
 
     release:
         needs: [build, mac]
@@ -102,27 +120,12 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v4
-            - uses: actions/download-artifact@v4
-              with:
-                  name: release-files
-            - uses: actions/download-artifact@v4
-              if: ${{ needs.mac.result == 'success' }}
-              with:
-                  name: mac-files
             - name: Publish
               env:
                   GH_TOKEN: ${{ github.token }}
                   DISCORD: ${{ secrets.DISCORD_DEV_WEBHOOK }}
-                  TAG: ${{ inputs.tag || format('v0.1.{0}', github.run_number) }}
                   NOTES: ${{ github.event.head_commit.message || 'Build from main' }}
               run: |
-                  gh release create "$TAG" \
-                    r9inycord-phoenix-windows.zip \
-                    installer/release/R9inycord2.Phoenix.Installer.exe \
-                    target/release/r9inycord.dll \
-                    $(ls r9inycord-phoenix-macos-arm64.zip 2>/dev/null) \
-                    --target "$GITHUB_SHA" \
-                    --title "R9inycord 2 for Phoenix $TAG" \
-                    --notes "$NOTES"
+                  gh release edit "$TAG" --draft=false --latest
                   .github/scripts/discord.sh "$DISCORD" "🧪 New Phoenix tester build: $TAG" \
                     "$(echo "$NOTES" | head -1)" "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
