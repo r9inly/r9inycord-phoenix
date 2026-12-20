@@ -871,7 +871,7 @@ impl Gpui {
         flow
     }
 
-    // A rounded box tinted and outlined in color, with an svg icon such as
+    // A rounded box tinted in color with a colored stripe on the left, and an svg icon such as
     // "icons/CircleInformation.svg" before the content.
     pub fn notice(&self, icon: &'static str, color: [f32; 4], content: Div) -> Div {
         let [h, s, l, _] = color;
@@ -880,9 +880,11 @@ impl Gpui {
             style.px::<4>(style.layout.padding, 12.0);
             style.px::<4>(style.layout.corner_radii, 8.0);
             style.px::<4>(style.layout.border_widths, 1.0);
+            // A thicker stripe on the left, like R9inycord 2's warnings.
+            style.px::<1>(style.layout.border_widths + 24, 4.0);
             style.put(style.layout.border_color, 1u32);
-            style.put(style.layout.border_color + 4, [h, s, l, 0.6]);
-            style.background([h, s, l, 0.1]);
+            style.put(style.layout.border_color + 4, [h, s, l, 0.55]);
+            style.background([h, s, l, 0.12]);
         });
         let icon = self.style(self.hover_icon(icon, 20.0, color, color), |style| {
             style.put(style.layout.flex_shrink, 1u64);

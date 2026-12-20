@@ -128,6 +128,12 @@ mod surface_transform;
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod surface_transition;
+// The warning colors R9inycord 2 uses everywhere (blue info, amber warning, red danger,
+// green good), as [hue, saturation, lightness, alpha].
+pub const NOTICE_INFO: [f32; 4] = [0.609, 1.0, 0.655, 1.0];
+pub const NOTICE_WARNING: [f32; 4] = [0.099, 0.858, 0.584, 1.0];
+pub const NOTICE_DANGER: [f32; 4] = [0.995, 0.835, 0.643, 1.0];
+pub const NOTICE_POSITIVE: [f32; 4] = [0.387, 0.473, 0.439, 1.0];
 mod widgets;
 
 use core::ffi::c_void;

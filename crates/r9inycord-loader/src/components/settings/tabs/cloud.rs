@@ -80,9 +80,9 @@ const SMALL: u8 = 1;
 const MEDIUM: u8 = 2;
 
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const BLUE: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
-const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
-const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
+const BLUE: [f32; 4] = crate::components::gpui::NOTICE_INFO;
+const YELLOW: [f32; 4] = crate::components::gpui::NOTICE_WARNING;
+const RED: [f32; 4] = crate::components::gpui::NOTICE_DANGER;
 
 static STATUS: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);

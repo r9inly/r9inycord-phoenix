@@ -79,7 +79,7 @@ const OFN_EXPLORER: u32 = 0x80000;
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
+const YELLOW: [f32; 4] = crate::components::gpui::NOTICE_WARNING;
 
 // Mana button variants.
 const PRIMARY: u8 = 0;

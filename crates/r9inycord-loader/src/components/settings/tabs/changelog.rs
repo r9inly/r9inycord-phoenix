@@ -22,7 +22,7 @@ const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
-const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
+const RED: [f32; 4] = crate::components::gpui::NOTICE_DANGER;
 
 // GPUI AlignItems / JustifyContent discriminants.
 const CENTER: u8 = 4;

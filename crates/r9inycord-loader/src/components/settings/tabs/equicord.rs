@@ -20,7 +20,7 @@ use crate::{home, log};
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const BLUE: [f32; 4] = [0.60, 0.85, 0.65, 1.0];
+const BLUE: [f32; 4] = crate::components::gpui::NOTICE_INFO;
 
 static RESTART: AtomicBool = AtomicBool::new(false);
 

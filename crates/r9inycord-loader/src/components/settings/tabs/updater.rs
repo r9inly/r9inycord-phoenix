@@ -39,7 +39,7 @@ const MAGIC: &[u8] = b"\x7fELF";
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
-const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
+const RED: [f32; 4] = crate::components::gpui::NOTICE_DANGER;
 
 // Mana button variants and size.
 const PRIMARY: u8 = 0;

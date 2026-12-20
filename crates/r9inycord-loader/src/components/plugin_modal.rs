@@ -55,11 +55,11 @@ impl PlaceKind {
 }
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.63, 0.06, 0.65, 1.0];
-pub(crate) const RED: [f32; 4] = [0.996, 0.87, 0.60, 1.0];
-const GREEN: [f32; 4] = [0.402, 0.65, 0.39, 1.0];
+pub(crate) const RED: [f32; 4] = crate::components::gpui::NOTICE_DANGER;
+const GREEN: [f32; 4] = crate::components::gpui::NOTICE_POSITIVE;
 const BRAND: [f32; 4] = [0.724, 0.396, 0.584, 1.0];
 const LINK: [f32; 4] = [0.745, 0.654, 0.775, 1.0];
-const YELLOW: [f32; 4] = [0.105, 0.86, 0.57, 1.0];
+const YELLOW: [f32; 4] = crate::components::gpui::NOTICE_WARNING;
 const SURFACE: [f32; 4] = [0.65, 0.05, 0.14, 1.0];
 const ACTIVE_PILL: [f32; 4] = [0.65, 0.05, 0.65, 0.14];
 const HOVER_PILL: [f32; 4] = [0.65, 0.05, 0.65, 0.08];

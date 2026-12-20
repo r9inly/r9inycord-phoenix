@@ -30,9 +30,9 @@ const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 pub(super) const ICON: [f32; 4] = [0.0, 0.0, 0.73, 1.0];
 const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
-const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
-const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
-const GREEN: [f32; 4] = [0.39, 0.47, 0.44, 1.0];
+const RED: [f32; 4] = crate::components::gpui::NOTICE_DANGER;
+const YELLOW: [f32; 4] = crate::components::gpui::NOTICE_WARNING;
+const GREEN: [f32; 4] = crate::components::gpui::NOTICE_POSITIVE;
 
 // How many plugins can be on before Discord tends to slow down.
 const PLUGIN_COUNT_GOOD: usize = 50;
@@ -59,6 +59,7 @@ const SHOW_ENABLED: &str = "show-enabled";
 const SHOW_DISABLED: &str = "show-disabled";
 const SHOW_FAVORITES: &str = "show-favorites";
 const SHOW_USERPLUGINS: &str = "show-userplugins";
+const SHOW_NEEDS_WORK: &str = "show-needs-work";
 const FAVORITES_KEY: &str = "plugins.favorites";
 
 const DISABLE_ALL_ASK: Ask = Ask {
@@ -75,7 +76,7 @@ const RESET_MODAL_ASK: Ask = Ask {
     action: reset_modal_plugin,
 };
 
-const STATUSES: [Choice; 5] = [
+const STATUSES: [Choice; 6] = [
     Choice {
         label: "All Plugins",
         value: SHOW_ALL,
@@ -94,6 +95,11 @@ const STATUSES: [Choice; 5] = [
     Choice {
         label: "Favorites",
         value: SHOW_FAVORITES,
+        icon: None,
+    },
+    Choice {
+        label: "Still Being Fixed",
+        value: SHOW_NEEDS_WORK,
         icon: None,
     },
     Choice {
@@ -237,6 +243,28 @@ fn chip(g: &Gpui, text: &str) -> Div {
         style.border();
     });
     g.child(chip, g.text(text, 12.0, 0.0, TEXT))
+}
+
+fn status_color(status: super::plugin_status::Status, alpha: f32) -> [f32; 4] {
+    let [h, s, l, _] = match status {
+        super::plugin_status::Status::Partial => YELLOW,
+        super::plugin_status::Status::NotHookedUp => RED,
+    };
+    [h, s, l, alpha]
+}
+
+// A small colored label on a plugin card for plugins that aren't finished on Phoenix.
+fn status_pill(g: &Gpui, status: super::plugin_status::Status) -> Div {
+    let color = status_color(status, 1.0);
+    let pill = g.style(g.flex(g.div()), |style| {
+        style.px::<4>(style.layout.padding, 2.0);
+        style.px::<1>(style.layout.padding + 8, 8.0);
+        style.px::<1>(style.layout.padding + 24, 8.0);
+        style.px::<4>(style.layout.corner_radii, 10.0);
+        style.flex_shrink(0.0);
+        style.background(status_color(status, 0.16));
+    });
+    g.child(pill, g.text(status.label(), 11.0, 600.0, color))
 }
 
 fn favorites() -> BTreeSet<String> {
@@ -679,7 +707,11 @@ fn card_content(g: &Gpui, plugin: &Plugin, controls: Div, height: f32) -> Div {
         style.px::<1>(style.layout.min_size + 8, 24.0);
         style.flex_shrink(0.0);
     });
-    let header = g.child(g.child(header, title), controls);
+    let status = super::plugin_status::of(plugin.name);
+    let header = match status {
+        Some((status, _)) => g.child(g.child(g.child(header, title), status_pill(g, status)), controls),
+        None => g.child(g.child(header, title), controls),
+    };
     let note = g.style(g.text(plugin.description, 13.0, 0.0, MUTED), |style| {
         style.px::<1>(style.layout.line_height, 16.25);
         style.px::<1>(style.layout.size + 8, 40.0);
@@ -693,6 +725,10 @@ fn card_content(g: &Gpui, plugin: &Plugin, controls: Div, height: f32) -> Div {
         style.flex_shrink(0.0);
     });
     let card = g.child(g.child(card, header), note);
+    let card = match status {
+        Some((status, _)) => g.style(card, |style| style.border_with_color(status_color(status, 0.55))),
+        None => card,
+    };
     if !plugin.required {
         return card;
     }
@@ -817,6 +853,7 @@ fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&st
         SHOW_DISABLED => !enabled,
         SHOW_FAVORITES => is_favorite(plugin.name),
         SHOW_USERPLUGINS => plugin.userplugin,
+        SHOW_NEEDS_WORK => super::plugin_status::of(plugin.name).is_some(),
         _ => true,
     };
     if !state || tags.iter().any(|tag| !plugin.tags.contains(tag)) {
@@ -851,6 +888,7 @@ fn shown_fast(
         SHOW_DISABLED => !enabled,
         SHOW_FAVORITES => favs.contains(plugin.name),
         SHOW_USERPLUGINS => plugin.userplugin,
+        SHOW_NEEDS_WORK => super::plugin_status::of(plugin.name).is_some(),
         _ => true,
     };
     if !state || (!tags.is_empty() && tags.iter().any(|tag| !plugin.tags.contains(tag))) {
@@ -980,7 +1018,14 @@ fn load_notice(g: &Gpui, count: usize) -> Div {
 fn management(g: &Gpui, enabled: usize) -> Div {
     let card = g.card(4.0, 16.0, SURFACE, true);
     if RESTART.load(Ordering::Relaxed) {
-        let card = g.child(card, g.text("Restart to finish", 16.0, 600.0, TEXT));
+        // Amber like R9inycord 2's restart card: tinted, with a stripe on the left.
+        let card = g.style(card, |style| {
+            let [h, s, l, _] = YELLOW;
+            style.border_with_color([h, s, l, 0.55]);
+            style.px::<1>(style.layout.border_widths + 24, 4.0);
+            style.background([h, s, l, 0.12]);
+        });
+        let card = g.child(card, g.text("Restart to finish", 16.0, 600.0, YELLOW));
         let card = g.child(
             card,
             g.text(
@@ -1902,6 +1947,18 @@ pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
             ),
         );
     }
+    if let Some((status, missing)) = super::plugin_status::of(plugin.name) {
+        let (icon, title) = match status {
+            super::plugin_status::Status::Partial => ("icons/Warning.svg", "Partly works on Phoenix. Still missing: "),
+            super::plugin_status::Status::NotHookedUp => (
+                "icons/Warning.svg",
+                "Not hooked up to Phoenix yet, so turning it on may do nothing. Missing: ",
+            ),
+        };
+        let color = status_color(status, 1.0);
+        let text = g.rich_text(&[(title, None), (missing, None)], 14.0, color, |_| {});
+        about = g.child(about, g.notice(icon, color, text));
+    }
     let mut badges = g.style(row(g, 6.0, START), |style| {
         style.put(style.layout.flex_wrap, 1u8);
     });
@@ -2251,7 +2308,7 @@ pub fn render(g: &Gpui) -> Div {
     ) {
         filters = g.child(filters, input);
     }
-    let statuses = &STATUSES[..if user > 0 { 5 } else { 4 }];
+    let statuses = &STATUSES[..if user > 0 { 6 } else { 5 }];
     let tags = cached_tags(&plugins);
     let controls = halves(
         g,
