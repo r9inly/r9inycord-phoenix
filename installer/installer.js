@@ -74,9 +74,28 @@ function phoenixInstalls() {
       }
     }
   } else if (PLATFORM === "darwin") {
-    const app = "/Applications/Discord Phoenix.app";
-    const exe = path.join(app, "Contents", "MacOS", "Discord");
-    if (exists(exe)) found.push({ branch: "Discord Phoenix", resources: app, exe, version: "standalone" });
+    const add = (branch, app, version) => {
+      const bin = path.join(app, "Contents", "MacOS");
+      let names = [];
+      try { names = fs.readdirSync(bin); } catch { return false; }
+      const exe = path.join(bin, names.includes("Discord") ? "Discord" : names[0] || "Discord");
+      if (!exists(exe)) return false;
+      found.push({ branch, resources: app, exe, version });
+      return true;
+    };
+    add("Discord Phoenix", "/Applications/Discord Phoenix.app", "standalone");
+    // The Phoenix switch inside Discord puts it in ~/Library/Application Support/discord*/phoenix-X.Y.Z/
+    const support = path.join(HOME, "Library", "Application Support");
+    for (const [dir, name] of [["discord", "Discord"], ["discordptb", "Discord PTB"], ["discordcanary", "Discord Canary"], ["discorddevelopment", "Discord Development"]]) {
+      let kids = [];
+      try { kids = fs.readdirSync(path.join(support, dir)).filter(n => n.startsWith("phoenix-")); } catch { continue; }
+      kids.sort((a, c) => cmpVersion(c, a));
+      for (const k of kids) {
+        let apps = [];
+        try { apps = fs.readdirSync(path.join(support, dir, k)).filter(n => n.endsWith(".app")); } catch { continue; }
+        if (apps.some(n => add(name, path.join(support, dir, k, n), k.replace("phoenix-", "")))) break;
+      }
+    }
   }
   return found;
 }
