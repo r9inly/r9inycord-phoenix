@@ -125,11 +125,12 @@ async function macInstall(entry) {
 
 function findInstalls() {
   return phoenixInstalls().map(p => {
-    const loader = path.join(p.resources, LOADER_NAMES[PLATFORM] || "");
+    const loader = path.join(p.resources, PLATFORM === "win32" ? "version.dll" : LOADER_NAMES[PLATFORM] || "");
     return {
       name: p.branch,
       data: p.branch.toLowerCase().replace(/\s+/g, ""),
       resources: p.resources,
+      path: p.resources,
       exe: p.exe,
       version: p.version,
       status: exists(PLATFORM === "darwin" ? macCopy() : loader) ? "r9inycord" : "clean"
@@ -179,6 +180,8 @@ async function install(entry) {
     const detail = (res.stderr || res.stdout || res.err?.message || "").trim();
     throw new Error(`Install failed. ${detail}`);
   }
+  fs.mkdirSync(dataDir(), { recursive: true });
+  fs.writeFileSync(path.join(dataDir(), "version.txt"), payloadVersion());
   reopenDiscord(entry);
   return (res.stdout || "").trim();
 }
@@ -197,6 +200,7 @@ async function uninstall(entry) {
     const detail = (res.stderr || res.stdout || res.err.message || "").trim();
     throw new Error(`Uninstall failed. ${detail}`);
   }
+  fs.rmSync(path.join(dataDir(), "version.txt"), { force: true });
   reopenDiscord(entry);
   return (res.stdout || "").trim();
 }
