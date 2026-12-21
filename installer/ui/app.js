@@ -90,7 +90,7 @@ function setMethod(m) {
 }
 document.querySelectorAll(".method").forEach(m => m.onclick = () => setMethod(m.dataset.m));
 
-const branchShort = n => ({ "Discord": "Stable", "Discord PTB": "PTB", "Discord Canary": "Canary", "Discord Development": "Development" }[n] || n);
+const branchShort = n => ({ "Discord": "Stable", "Discord PTB": "PTB", "Discord Canary": "Canary", "Discord Development": "Development", "Discord Phoenix": "Phoenix" }[n] || n);
 const statusText = { clean: ["Not installed", "dim"], r9inycord: ["R9inycord 2 installed", "ok"], other: ["Another mod installed", "warn"] };
 const discordIcon = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.6 5.3A17 17 0 0 0 15.4 4l-.5 1.1a15.7 15.7 0 0 0-5.8 0L8.6 4a17 17 0 0 0-4.2 1.3C1.7 9.3 1 13.2 1.3 17a17 17 0 0 0 5.2 2.6l1.1-1.8a11 11 0 0 1-1.7-.8l.4-.3a12.2 12.2 0 0 0 11.4 0l.4.3-1.7.8 1.1 1.8a17 17 0 0 0 5.2-2.6c.4-4.4-.7-8.3-3.1-11.7zM8.5 14.7c-1 0-1.9-1-1.9-2.1s.8-2.1 1.9-2.1 1.9 1 1.9 2.1-.8 2.1-1.9 2.1zm7 0c-1 0-1.9-1-1.9-2.1s.8-2.1 1.9-2.1 1.9 1 1.9 2.1-.8 2.1-1.9 2.1z"/></svg>';
 
