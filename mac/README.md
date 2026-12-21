@@ -2,7 +2,11 @@
 
 For Macs with Apple Silicon (M1 or newer). This is an early test build: many plugins don't work yet on Mac.
 
-## Start it
+## Easy way: the installer
+
+Download `R9inycord2.Phoenix.Installer.macOS.zip`, unzip it, open the app and press **Install**. If your Mac blocks it, go to System Settings → Privacy & Security → **Open Anyway**.
+
+## By hand
 
 1. Quit Discord Phoenix.
 2. Unzip this folder, then in Terminal:

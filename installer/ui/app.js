@@ -176,7 +176,7 @@ $("go").onclick = async () => {
     const r = await call(m === "repair" ? "install" : m, { path: t.path });
     if (r.ok) {
       toast("ok", {
-        install: "<b>Done.</b> Discord is restarting. Open <b>User Settings</b> (the gear next to your name) and look for <b>R9inycord 2</b> on the left." + (state.info && state.info.os === "darwin" ? " If a Discord update removes it, come back and press Repair." : ""),
+        install: "<b>Done.</b> Discord is restarting. Open <b>User Settings</b> (the gear next to your name) and look for <b>R9inycord 2</b> on the left." + (state.info && state.info.os === "darwin" ? " After a Discord update, come back and press Repair." : ""),
         repair: "<b>Done.</b> R9inycord 2 was put back and Discord is restarting.",
         uninstall: "<b>Done.</b> Discord is back to normal. Your R9inycord 2 settings are kept in case you reinstall.",
         openasar: "<b>Done.</b> OpenAsar is installed and Discord is restarting."
@@ -210,12 +210,12 @@ const GUIDE = {
     ["Reload when a plugin asks", "Press <kbd>Ctrl</kbd> + <kbd>R</kbd> in Discord to reload it."]
   ],
   darwin: [
-    ["Install Discord and open it once", "Drag Discord into <b>Applications</b>, open it and sign in, then quit it."],
-    ["Open R9inycord 2 Installer", "Unzip it, then <b>right-click</b> the app and choose <b>Open</b>, then <b>Open</b> again. You only need to do this the first time."],
-    ["Allow it to change Discord", "If your Mac asks, enter your password. If it says it can't modify Discord, open <b>System Settings → Privacy &amp; Security → App Management</b> and turn on R9inycord 2 Installer."],
+    ["Install Discord and open it once", "Drag Discord Phoenix into <b>Applications</b>, open it and sign in, then quit it."],
+    ["Open R9inycord 2 Installer", "Unzip it and open the app. If your Mac blocks it, go to <b>System Settings → Privacy &amp; Security</b> and press <b>Open Anyway</b>."],
+    ["Allow it to change Discord", "Your original Discord isn't changed. R9inycord runs from a copy called <b>R9inycord 2 Phoenix</b> in your home <b>Applications</b> folder."],
     ["Press Install R9inycord 2", "Discord closes for a moment and reopens by itself."],
     ["Open R9inycord 2 in Discord", "Press the gear next to your name. <b>R9inycord 2</b> is in the list on the left. Turn plugins on under <b>Plugins</b>."],
-    ["After Discord updates", "Mac Discord updates remove R9inycord. Open this installer and press <b>Repair</b> to put it back."]
+    ["After Discord updates", "Open this installer and press <b>Repair</b> to rebuild the copy from the new version."]
   ]
 };
 const FAQ = [
@@ -225,11 +225,11 @@ const FAQ = [
   }],
   ["It disappeared after Discord updated", {
     win32: "Big Discord updates can replace the files R9inycord 2 uses. Open this installer and press <b>Repair</b>. Your settings and plugins come back as they were.",
-    darwin: "This happens on Mac every time Discord updates itself. Open this installer and press <b>Repair</b>. Your settings and plugins come back as they were."
+    darwin: "Open this installer and press <b>Repair</b> to rebuild the R9inycord copy from the new version."
   }],
   ["Installing failed or said access was denied", {
     win32: "<ol><li>Make sure Discord is fully closed, including the icon by the clock.</li><li>Run the installer again.</li><li>If your antivirus blocked it, allow R9inycord 2 Installer and try again. Some antivirus apps flag anything that changes another app's files.</li></ol>",
-    darwin: "<ol><li>Open <b>System Settings → Privacy &amp; Security → App Management</b> and turn on <b>R9inycord 2 Installer</b>.</li><li>Enter your password if your Mac asks.</li><li>Make sure Discord is in <b>Applications</b>, not in Downloads, then try again.</li></ol>"
+    darwin: "<ol><li>Make sure <b>Discord Phoenix</b> is in <b>Applications</b>, not in Downloads.</li><li>Quit it, then try again.</li></ol>"
   }],
   ["The installer won't open", {
     win32: "If you see <b>Windows protected your PC</b>, press <b>More info</b> then <b>Run anyway</b>. If nothing happens at all, your antivirus may have quarantined it: restore it there, or download it again from the R9inycord 2 GitHub page.",
