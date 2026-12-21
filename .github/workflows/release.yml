@@ -113,6 +113,18 @@ jobs:
               env:
                   GH_TOKEN: ${{ github.token }}
               run: gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber r9inycord-phoenix-macos-arm64.zip
+            - name: Build Mac installer
+              run: |
+                  out=target/aarch64-apple-darwin/release
+                  cp "$out/libr9inycord.dylib" "$out/r9inycord-inject" installer/payload/
+                  node -e "require('fs').writeFileSync('installer/payload/update.json', JSON.stringify({version: process.env.TAG.replace(/^v/, '')}, null, 2))"
+                  cd installer
+                  npm ci --no-audit --no-fund
+                  npx electron-builder --mac zip --arm64 --publish never
+            - name: Upload the Mac installer
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber installer/release/R9inycord2.Phoenix.Installer.macOS.zip
 
     release:
         needs: [build, mac]
