@@ -10,7 +10,7 @@
     "start": "electron .",
     "test": "node test/run.js",
     "dist:win": "electron-builder --win portable",
-    "dist:mac": "electron-builder --mac zip"
+    "dist:mac": "electron-builder --mac zip --arm64"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.1",
@@ -42,6 +42,13 @@
     },
     "portable": {
       "artifactName": "R9inycord2.Phoenix.Installer.exe"
+    },
+    "mac": {
+      "target": "zip",
+      "icon": "build/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "artifactName": "R9inycord2.Phoenix.Installer.macOS.zip"
     }
   },
   "productName": "R9inycord 2 for Phoenix Installer"

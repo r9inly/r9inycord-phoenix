@@ -3,7 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 
 const PLATFORM = (process.env.R9INYCORD_TEST && process.env.R9INYCORD_TEST_PLATFORM) || process.platform;
 const HOME = (process.env.R9INYCORD_TEST && process.env.R9INYCORD_TEST_HOME) || os.homedir();
@@ -81,6 +81,48 @@ function phoenixInstalls() {
   return found;
 }
 
+// macOS: the injector never touches the original app. It makes a patched copy in ~/Applications
+// that loads the dylib from a fixed path, so the payload has to live somewhere permanent.
+const macCopy = () => path.join(HOME, "Applications", "R9inycord 2 Phoenix.app");
+const macPayload = () => path.join(dataDir(), "bin");
+
+async function macInstall(entry) {
+  const dir = macPayload();
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of [INJECTOR_NAMES.darwin, LOADER_NAMES.darwin]) {
+    const dest = path.join(dir, name);
+    fs.rmSync(dest, { force: true });
+    fs.writeFileSync(dest, fs.readFileSync(path.join(PAYLOAD_DIR, name)), { mode: 0o755 });
+    await run("/usr/bin/xattr", ["-c", dest]);
+  }
+  // Force a fresh copy, so Repair really repairs.
+  fs.rmSync(macCopy(), { recursive: true, force: true });
+
+  const logFile = path.join(dir, "install.log");
+  const log = fs.openSync(logFile, "w");
+  const child = spawn(path.join(dir, INJECTOR_NAMES.darwin), [entry.resources], { detached: true, stdio: ["ignore", log, log] });
+  fs.closeSync(log);
+  let failed = false;
+  child.on("error", () => { failed = true; });
+  child.on("exit", () => { failed = true; });
+
+  // The injector turns into Discord once the copy is ready, so wait for that.
+  const deadline = Date.now() + 180_000;
+  while (!failed && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 1000));
+    const ps = await run("/bin/ps", ["-p", String(child.pid), "-o", "command="]);
+    if ((ps.stdout || "").startsWith(macCopy())) {
+      child.unref();
+      fs.writeFileSync(path.join(dataDir(), "version.txt"), payloadVersion());
+      return "installed";
+    }
+  }
+  if (!failed) child.kill();
+  let detail = "";
+  try { detail = fs.readFileSync(logFile, "utf8").trim(); } catch {}
+  throw new Error(`Install failed. ${detail}`);
+}
+
 function findInstalls() {
   return phoenixInstalls().map(p => {
     const loader = path.join(p.resources, LOADER_NAMES[PLATFORM] || "");
@@ -90,7 +132,7 @@ function findInstalls() {
       resources: p.resources,
       exe: p.exe,
       version: p.version,
-      status: exists(loader) ? "r9inycord" : "clean"
+      status: exists(PLATFORM === "darwin" ? macCopy() : loader) ? "r9inycord" : "clean"
     };
   });
 }
@@ -109,7 +151,9 @@ async function closeDiscord(entry) {
   if (PLATFORM === "win32") {
     await run("taskkill", ["/F", "/IM", exe]);
   } else if (PLATFORM === "darwin") {
-    await run("osascript", ["-e", 'tell application "Discord" to quit']);
+    for (const app of [entry.resources, macCopy()]) {
+      await run("/usr/bin/pkill", ["-f", `^${app}/Contents/MacOS/`]);
+    }
   }
   await new Promise(r => setTimeout(r, 1500));
 }
@@ -129,6 +173,7 @@ async function install(entry) {
   const missing = checkPayload();
   if (missing.length) throw new Error(`The installer is missing: ${missing.join(", ")}. Please download a fresh copy.`);
   await closeDiscord(entry);
+  if (PLATFORM === "darwin") return macInstall(entry);
   const res = await run(injector(), ["--install", entry.resources], "y\n");
   if (res.err || /^(error|fail)/i.test((res.stdout || "").trim())) {
     const detail = (res.stderr || res.stdout || res.err?.message || "").trim();
@@ -140,6 +185,13 @@ async function install(entry) {
 
 async function uninstall(entry) {
   await closeDiscord(entry);
+  if (PLATFORM === "darwin") {
+    fs.rmSync(macCopy(), { recursive: true, force: true });
+    fs.rmSync(macPayload(), { recursive: true, force: true });
+    fs.rmSync(path.join(dataDir(), "version.txt"), { force: true });
+    reopenDiscord(entry);
+    return "uninstalled";
+  }
   const res = await run(injector(), ["--uninstall", entry.resources]);
   if (res.err) {
     const detail = (res.stderr || res.stdout || res.err.message || "").trim();
